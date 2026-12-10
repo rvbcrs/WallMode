@@ -157,7 +157,7 @@ internal object LocalControlSettings {
         "system" to listOf(
             Group("Health watchdog", listOf(
                 toggle(KioskSettings::watchdogEnabled, "Enable watchdog ping & auto-recovery") { s, v -> s.copy(watchdogEnabled = v) },
-                text(KioskSettings::watchdogPingPath, "Watchdog ping path (example: api/)") { s, v -> s.copy(watchdogPingPath = v) },
+                text(KioskSettings::watchdogPingPath, "Watchdog ping path (example: manifest.json)") { s, v -> s.copy(watchdogPingPath = v) },
                 number(KioskSettings::watchdogPingIntervalSeconds, "Watchdog interval (seconds)",
                     KioskPreferences.MIN_WATCHDOG_PING_INTERVAL_SECONDS..KioskPreferences.MAX_WATCHDOG_PING_INTERVAL_SECONDS) { s, v -> s.copy(watchdogPingIntervalSeconds = v) }
             )),
