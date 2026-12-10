@@ -1005,9 +1005,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun buildWatchdogUrl(settings: KioskSettings): String {
-        val base = KioskPreferences.normalizeBaseUrl(settings.homeAssistantUrl).trimEnd('/')
-        val path = KioskPreferences.normalizeDashboardPath(settings.watchdogPingPath)
-        return if (path.isBlank()) base else "$base/$path"
+        return KioskPreferences.buildWatchdogUrl(settings.homeAssistantUrl, settings.watchdogPingPath)
     }
 
     private fun pingUrl(url: String): Boolean {

@@ -266,8 +266,10 @@ class KioskPreferences(context: Context) {
             lockTaskMode = prefs.getBoolean(KEY_LOCK_TASK_MODE, DEFAULT_LOCK_TASK_MODE),
             autoReloadOnFailure = prefs.getBoolean(KEY_AUTO_RELOAD_ON_FAILURE, DEFAULT_AUTO_RELOAD_ON_FAILURE),
             watchdogEnabled = prefs.getBoolean(KEY_WATCHDOG_ENABLED, DEFAULT_WATCHDOG_ENABLED),
-            watchdogPingPath = prefs.getString(KEY_WATCHDOG_PING_PATH, DEFAULT_WATCHDOG_PING_PATH)
-                ?: DEFAULT_WATCHDOG_PING_PATH,
+            watchdogPingPath = migrateWatchdogPingPath(
+                prefs.getString(KEY_WATCHDOG_PING_PATH, DEFAULT_WATCHDOG_PING_PATH)
+                    ?: DEFAULT_WATCHDOG_PING_PATH
+            ),
             watchdogPingIntervalSeconds = clampInt(
                 prefs.getInt(KEY_WATCHDOG_PING_INTERVAL_SECONDS, DEFAULT_WATCHDOG_PING_INTERVAL_SECONDS),
                 MIN_WATCHDOG_PING_INTERVAL_SECONDS,
@@ -484,7 +486,7 @@ class KioskPreferences(context: Context) {
             .putBoolean(KEY_LOCK_TASK_MODE, settings.lockTaskMode)
             .putBoolean(KEY_AUTO_RELOAD_ON_FAILURE, settings.autoReloadOnFailure)
             .putBoolean(KEY_WATCHDOG_ENABLED, settings.watchdogEnabled)
-            .putString(KEY_WATCHDOG_PING_PATH, normalizeDashboardPath(settings.watchdogPingPath))
+            .putString(KEY_WATCHDOG_PING_PATH, migrateWatchdogPingPath(settings.watchdogPingPath))
             .putInt(
                 KEY_WATCHDOG_PING_INTERVAL_SECONDS,
                 clampInt(
@@ -912,7 +914,7 @@ class KioskPreferences(context: Context) {
             lockTaskMode = json.optBoolean("lockTaskMode", current.lockTaskMode),
             autoReloadOnFailure = json.optBoolean("autoReloadOnFailure", current.autoReloadOnFailure),
             watchdogEnabled = json.optBoolean("watchdogEnabled", current.watchdogEnabled),
-            watchdogPingPath = json.optString("watchdogPingPath", current.watchdogPingPath),
+            watchdogPingPath = migrateWatchdogPingPath(json.optString("watchdogPingPath", current.watchdogPingPath)),
             watchdogPingIntervalSeconds = json.optInt(
                 "watchdogPingIntervalSeconds",
                 current.watchdogPingIntervalSeconds
@@ -1155,7 +1157,11 @@ class KioskPreferences(context: Context) {
         const val DEFAULT_LOCK_TASK_MODE = false
         const val DEFAULT_AUTO_RELOAD_ON_FAILURE = true
         const val DEFAULT_WATCHDOG_ENABLED = true
-        const val DEFAULT_WATCHDOG_PING_PATH = "api/"
+        // Must stay unauthenticated: Home Assistant logs every unauthenticated request to
+        // its API as a failed login attempt.
+        const val DEFAULT_WATCHDOG_PING_PATH = "manifest.json"
+        // Earlier releases pinged `api/`, which is authenticated in Home Assistant.
+        private const val LEGACY_WATCHDOG_PING_PATH = "api/"
         const val DEFAULT_WATCHDOG_PING_INTERVAL_SECONDS = 45
         const val DEFAULT_UPDATES_ENABLED = false
         const val DEFAULT_UPDATES_REPO = "rvbcrs/WallMode"
@@ -1286,6 +1292,24 @@ class KioskPreferences(context: Context) {
             } else {
                 normalized
             }
+        }
+
+        // A saved, imported or typed `api/` is the retired default, so it moves to the
+        // current one instead of keeping the failed-login attempts coming.
+        internal fun migrateWatchdogPingPath(value: String): String {
+            val normalized = normalizeDashboardPath(value)
+            return if (normalized.equals(LEGACY_WATCHDOG_PING_PATH, ignoreCase = true)) {
+                DEFAULT_WATCHDOG_PING_PATH
+            } else {
+                normalized
+            }
+        }
+
+        // An empty path pings the dashboard base URL itself.
+        internal fun buildWatchdogUrl(baseUrl: String, pingPath: String): String {
+            val base = normalizeBaseUrl(baseUrl).trimEnd('/')
+            val path = migrateWatchdogPingPath(pingPath)
+            return if (path.isBlank()) base else "$base/$path"
         }
 
         fun clampInt(value: Int, minValue: Int, maxValue: Int): Int {

@@ -134,11 +134,15 @@ object HomeAssistantDiscovery {
         return ordered.toList()
     }
 
-    private fun probeHomeAssistant(baseUrl: String, timeoutMs: Int): Boolean {
-        if (looksLikeHomeAssistantApi(baseUrl, timeoutMs)) {
+    internal fun probeHomeAssistant(baseUrl: String, timeoutMs: Int): Boolean {
+        // The unauthenticated fingerprints come first: Home Assistant logs every
+        // unauthenticated request to its API as a failed login attempt.
+        if (looksLikeHomeAssistantRoot(baseUrl, timeoutMs)) {
             return true
         }
-        return looksLikeHomeAssistantRoot(baseUrl, timeoutMs)
+        // Only a server that gives no unauthenticated hint, such as Home Assistant behind
+        // an authenticating reverse proxy, still needs the API probe.
+        return looksLikeHomeAssistantApi(baseUrl, timeoutMs)
     }
 
     private fun looksLikeHomeAssistantApi(baseUrl: String, timeoutMs: Int): Boolean {

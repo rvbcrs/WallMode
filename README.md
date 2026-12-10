@@ -435,7 +435,7 @@ When Android reports that the network is lost, WallMode shows a recovery state. 
 
 ### Health watchdog
 
-The watchdog is enabled by default and requests a configurable path below the dashboard base URL. Its default is `api/` every 45 seconds; the interval accepts 15–1800 seconds. Any HTTP response from 100 through 499 counts as transport-level reachability.
+The watchdog is enabled by default and requests a configurable path below the dashboard base URL. Its default is `manifest.json` every 45 seconds; the interval accepts 15–1800 seconds. The path should not require authentication: Home Assistant logs every unauthenticated request to `/api/` as a failed login attempt. Any HTTP response from 100 through 499 counts as transport-level reachability.
 
 After two consecutive failures WallMode schedules a reload when automatic recovery is enabled. After four it recreates the activity and WebView. Recreation is skipped while a temporary takeover is active; a later failed check can trigger it after the takeover ends.
 

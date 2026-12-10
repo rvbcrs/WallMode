@@ -121,7 +121,7 @@
     <string name="custom_user_agent">Custom user-agent override (optional)</string>
 
     <string name="watchdog_enabled">Enable watchdog ping &amp; auto-recovery</string>
-    <string name="watchdog_ping_path">Watchdog ping path (example: api/)</string>
+    <string name="watchdog_ping_path">Watchdog ping path (example: manifest.json)</string>
     <string name="watchdog_interval_seconds">Watchdog interval (seconds)</string>
 
     <string name="enable_profile_schedule">Enable scheduled profile switching</string>

@@ -77,6 +77,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The health watchdog no longer pings `api/` by default and the opt-in Home Assistant discovery probes the unauthenticated root page first. Home Assistant logs every unauthenticated request to `/api/` as a failed login attempt, so the old behavior produced one every 45 seconds per device. The watchdog default is now `manifest.json`; a saved or imported `api/` moves to it, and other paths are kept.
 - Immich 3 shared-album photo clocks now fall back to the share-compatible timeline API when metadata search returns HTTP 403, filtering videos and trashed assets while retaining the 1,000-photo limit.
 - Connected opt-in startup Home Assistant discovery for the default HA address, while preserving chosen dashboard URLs and ignoring late results after navigation, settings changes or event takeovers.
 - Applied the native settings admin-unlock timeout with process-local, monotonic sessions scoped to the password and preference store; password changes invalidate remembered access, and kiosk exit still requires fresh authentication.
