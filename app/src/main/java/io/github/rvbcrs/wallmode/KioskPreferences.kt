@@ -13,8 +13,8 @@ import java.security.SecureRandom
 import java.util.Collections
 import java.util.UUID
 import java.util.WeakHashMap
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 enum class BrowserEngine {
     WEBVIEW,
@@ -54,7 +54,9 @@ enum class AdminButtonCorner {
 
 enum class AmbientScene {
     AURORA_WEATHER,
-    GLOW_CLOCK;
+    GLOW_CLOCK,
+    /** Photos only, like a Frameo slideshow: no clock, card or scrim. */
+    PHOTO_FRAME;
 
     companion object {
         fun fromStoredValue(value: String?): AmbientScene {
@@ -147,6 +149,11 @@ data class KioskSettings(
     val browserEngine: BrowserEngine,
     val homeAssistantUrl: String,
     val dashboardPath: String,
+    val nativeDashboard: Boolean,
+    /** URL path of the Home Assistant dashboard the native screen draws, e.g. `wallmode-frame`. */
+    val nativeDashboardPath: String,
+    /** Agenda covers the calendar card's HA view (week, day, month); off = today and tomorrow. */
+    val nativeAgendaFollowsCard: Boolean,
     val appendKiosk: Boolean,
     val reloadIntervalSeconds: Int,
     val keepScreenOn: Boolean,
@@ -163,6 +170,8 @@ data class KioskSettings(
     val updateCheckIntervalHours: Int,
     val allowMixedContent: Boolean,
     val allowThirdPartyCookies: Boolean,
+    val builtInCardsOnly: Boolean,
+    val homeAssistantKioskMode: Boolean,
     val autoplayEnabled: Boolean,
     val desktopMode: Boolean,
     val customUserAgent: String,
@@ -187,6 +196,8 @@ data class KioskSettings(
     val ambientImmichShareUrl: String,
     val ambientPhotoIntervalSeconds: Int,
     val ambientWeatherLocation: String,
+    /** A Home Assistant `weather.*` entity; when set (and HA is configured) it replaces Open-Meteo. */
+    val ambientWeatherEntity: String,
     val ambientDimAfterSeconds: Int,
     val ambientBrightnessPercent: Int,
     val ambientFollowSystemBrightness: Boolean,
@@ -230,6 +241,10 @@ class KioskPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
 
+    init {
+        if (OBSOLETE_KEYS.any(prefs::contains)) prefs.edit().apply { OBSOLETE_KEYS.forEach(::remove) }.apply()
+    }
+
     fun shouldShowStartupCameraPrompt(): Boolean {
         return !prefs.getBoolean(KEY_STARTUP_CAMERA_PROMPT_SHOWN, false)
     }
@@ -237,6 +252,11 @@ class KioskPreferences(context: Context) {
     fun markStartupCameraPromptShown() {
         prefs.edit().putBoolean(KEY_STARTUP_CAMERA_PROMPT_SHOWN, true).apply()
     }
+
+    /** Whether slideshow videos play with sound: the quick panel's switch, apart from the media volume. */
+    var slideshowVideoSound: Boolean
+        get() = prefs.getBoolean(KEY_SLIDESHOW_VIDEO_SOUND, true)
+        set(value) = prefs.edit().putBoolean(KEY_SLIDESHOW_VIDEO_SOUND, value).apply()
 
     fun setPresenceWakeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_PRESENCE_WAKE_ENABLED, enabled).apply()
@@ -251,6 +271,9 @@ class KioskPreferences(context: Context) {
                 ?: DEFAULT_HOME_ASSISTANT_URL,
             dashboardPath = prefs.getString(KEY_DASHBOARD_PATH, DEFAULT_DASHBOARD_PATH)
                 ?: DEFAULT_DASHBOARD_PATH,
+            nativeDashboard = prefs.getBoolean(KEY_NATIVE_DASHBOARD, DEFAULT_NATIVE_DASHBOARD),
+            nativeDashboardPath = prefs.getString(KEY_NATIVE_DASHBOARD_PATH, "").orEmpty(),
+            nativeAgendaFollowsCard = prefs.getBoolean(KEY_NATIVE_AGENDA_FOLLOWS_CARD, DEFAULT_NATIVE_AGENDA_FOLLOWS_CARD),
             appendKiosk = prefs.getBoolean(KEY_APPEND_KIOSK, DEFAULT_APPEND_KIOSK),
             reloadIntervalSeconds = clampInt(
                 prefs.getInt(KEY_RELOAD_INTERVAL_SECONDS, DEFAULT_RELOAD_INTERVAL_SECONDS),
@@ -287,6 +310,8 @@ class KioskPreferences(context: Context) {
                 KEY_ALLOW_THIRD_PARTY_COOKIES,
                 DEFAULT_ALLOW_THIRD_PARTY_COOKIES
             ),
+            builtInCardsOnly = prefs.getBoolean(KEY_BUILT_IN_CARDS_ONLY, DEFAULT_BUILT_IN_CARDS_ONLY),
+            homeAssistantKioskMode = prefs.getBoolean(KEY_HA_KIOSK_MODE, DEFAULT_HA_KIOSK_MODE),
             autoplayEnabled = prefs.getBoolean(KEY_AUTOPLAY_ENABLED, DEFAULT_AUTOPLAY_ENABLED),
             desktopMode = prefs.getBoolean(KEY_DESKTOP_MODE, DEFAULT_DESKTOP_MODE),
             customUserAgent = prefs.getString(KEY_CUSTOM_USER_AGENT, DEFAULT_CUSTOM_USER_AGENT)
@@ -370,6 +395,7 @@ class KioskPreferences(context: Context) {
                 KEY_AMBIENT_WEATHER_LOCATION,
                 DEFAULT_AMBIENT_WEATHER_LOCATION
             ) ?: DEFAULT_AMBIENT_WEATHER_LOCATION,
+            ambientWeatherEntity = prefs.getString(KEY_AMBIENT_WEATHER_ENTITY, "").orEmpty(),
             ambientDimAfterSeconds = clampInt(
                 prefs.getInt(KEY_AMBIENT_DIM_AFTER_SECONDS, DEFAULT_AMBIENT_DIM_AFTER_SECONDS),
                 MIN_AMBIENT_DIM_AFTER_SECONDS,
@@ -431,6 +457,9 @@ class KioskPreferences(context: Context) {
         require(isHttpOrHttpsUrl(normalizeBaseUrl(settings.homeAssistantUrl))) {
             "Dashboard URL must be a valid HTTP(S) address"
         }
+        require(isValidDashboardPath(settings.nativeDashboardPath.trim())) {
+            "Native screen dashboard must be a Home Assistant dashboard URL path, e.g. wallmode-frame"
+        }
         require(!settings.scheduleProfilesEnabled || DashboardProfileSchedule.hasValidStartHours(
             settings.homeStartHour, settings.wallStartHour, settings.nightStartHour
         )) { "Profile start hours must be different and between 0 and 23" }
@@ -464,10 +493,17 @@ class KioskPreferences(context: Context) {
             settings.mqttUseTls,
             settings.mqttUsername
         )
+        // The access token is only ever sent to the Home Assistant origin it was saved for.
+        val storedHomeAssistantOrigin = homeAssistantOrigin(
+            prefs.getString(KEY_HOME_ASSISTANT_URL, DEFAULT_HOME_ASSISTANT_URL).orEmpty()
+        )
         val editor = prefs.edit()
             .putString(KEY_BROWSER_ENGINE, settings.browserEngine.name)
             .putString(KEY_HOME_ASSISTANT_URL, normalizeBaseUrl(settings.homeAssistantUrl))
             .putString(KEY_DASHBOARD_PATH, normalizeDashboardPath(settings.dashboardPath))
+            .putBoolean(KEY_NATIVE_DASHBOARD, settings.nativeDashboard)
+            .putString(KEY_NATIVE_DASHBOARD_PATH, settings.nativeDashboardPath.trim())
+            .putBoolean(KEY_NATIVE_AGENDA_FOLLOWS_CARD, settings.nativeAgendaFollowsCard)
             .putBoolean(KEY_APPEND_KIOSK, settings.appendKiosk)
             .putInt(
                 KEY_RELOAD_INTERVAL_SECONDS,
@@ -505,6 +541,8 @@ class KioskPreferences(context: Context) {
             )
             .putBoolean(KEY_ALLOW_MIXED_CONTENT, settings.allowMixedContent)
             .putBoolean(KEY_ALLOW_THIRD_PARTY_COOKIES, settings.allowThirdPartyCookies)
+            .putBoolean(KEY_BUILT_IN_CARDS_ONLY, settings.builtInCardsOnly)
+            .putBoolean(KEY_HA_KIOSK_MODE, settings.homeAssistantKioskMode)
             .putBoolean(KEY_AUTOPLAY_ENABLED, settings.autoplayEnabled)
             .putBoolean(KEY_DESKTOP_MODE, settings.desktopMode)
             .putString(KEY_CUSTOM_USER_AGENT, settings.customUserAgent.trim())
@@ -551,6 +589,10 @@ class KioskPreferences(context: Context) {
                 )
             )
             .putString(KEY_AMBIENT_WEATHER_LOCATION, settings.ambientWeatherLocation.trim())
+            .putString(
+                KEY_AMBIENT_WEATHER_ENTITY,
+                EntityIds.parse(settings.ambientWeatherEntity).firstOrNull { it.startsWith("weather.") }.orEmpty()
+            )
             .putInt(
                 KEY_AMBIENT_DIM_AFTER_SECONDS,
                 clampInt(
@@ -609,6 +651,10 @@ class KioskPreferences(context: Context) {
         if (storedMqttIdentity != newMqttIdentity) {
             editor.remove(KEY_MQTT_PASSWORD)
         }
+        if (storedHomeAssistantOrigin != homeAssistantOrigin(settings.homeAssistantUrl)) {
+            editor.remove(KEY_HA_ACCESS_TOKEN)
+            editor.remove(KEY_NATIVE_DASHBOARD_CACHE)
+        }
         editor.apply()
     }
 
@@ -617,6 +663,9 @@ class KioskPreferences(context: Context) {
             browserEngine = DEFAULT_BROWSER_ENGINE,
             homeAssistantUrl = DEFAULT_HOME_ASSISTANT_URL,
             dashboardPath = DEFAULT_DASHBOARD_PATH,
+            nativeDashboard = DEFAULT_NATIVE_DASHBOARD,
+            nativeDashboardPath = "",
+            nativeAgendaFollowsCard = DEFAULT_NATIVE_AGENDA_FOLLOWS_CARD,
             appendKiosk = DEFAULT_APPEND_KIOSK,
             reloadIntervalSeconds = DEFAULT_RELOAD_INTERVAL_SECONDS,
             keepScreenOn = DEFAULT_KEEP_SCREEN_ON,
@@ -633,6 +682,8 @@ class KioskPreferences(context: Context) {
             updateCheckIntervalHours = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
             allowMixedContent = DEFAULT_ALLOW_MIXED_CONTENT,
             allowThirdPartyCookies = DEFAULT_ALLOW_THIRD_PARTY_COOKIES,
+            builtInCardsOnly = DEFAULT_BUILT_IN_CARDS_ONLY,
+            homeAssistantKioskMode = DEFAULT_HA_KIOSK_MODE,
             autoplayEnabled = DEFAULT_AUTOPLAY_ENABLED,
             desktopMode = DEFAULT_DESKTOP_MODE,
             customUserAgent = DEFAULT_CUSTOM_USER_AGENT,
@@ -657,6 +708,7 @@ class KioskPreferences(context: Context) {
             ambientImmichShareUrl = DEFAULT_AMBIENT_IMMICH_SHARE_URL,
             ambientPhotoIntervalSeconds = DEFAULT_AMBIENT_PHOTO_INTERVAL_SECONDS,
             ambientWeatherLocation = DEFAULT_AMBIENT_WEATHER_LOCATION,
+            ambientWeatherEntity = "",
             ambientDimAfterSeconds = DEFAULT_AMBIENT_DIM_AFTER_SECONDS,
             ambientBrightnessPercent = DEFAULT_AMBIENT_BRIGHTNESS_PERCENT,
             ambientFollowSystemBrightness = DEFAULT_AMBIENT_FOLLOW_SYSTEM_BRIGHTNESS,
@@ -696,7 +748,8 @@ class KioskPreferences(context: Context) {
             val matches = verifyPbkdf2Password(stored, normalized)
             if (matches) {
                 val iterationCount = parsePbkdf2Iterations(stored)
-                if (iterationCount != null && iterationCount > PBKDF2_ITERATIONS) {
+                // 2x margin: calibration jitter must not trigger a re-save on every unlock.
+                if (iterationCount != null && iterationCount > 2 * pbkdf2Iterations) {
                     // Re-save with the current work factor so future unlocks are faster on older tablets.
                     setAdminPassword(normalized)
                 }
@@ -735,6 +788,47 @@ class KioskPreferences(context: Context) {
             .remove(KEY_ADMIN_PASSWORD_HASH)
             .remove(KEY_LAST_ADMIN_UNLOCK_AT_MILLIS)
             .apply()
+    }
+
+    private fun homeAssistantOrigin(url: String): String? = runCatching {
+        val uri = java.net.URI(normalizeBaseUrl(url))
+        "${uri.scheme?.lowercase()}://${uri.host?.lowercase()}:${uri.port}"
+    }.getOrNull()
+
+    fun hasHomeAssistantToken(): Boolean = !prefs.getString(KEY_HA_ACCESS_TOKEN, null).isNullOrBlank()
+
+    fun homeAssistantToken(): String = prefs.getString(KEY_HA_ACCESS_TOKEN, "").orEmpty()
+
+    fun setHomeAssistantToken(token: String) {
+        prefs.edit().putString(KEY_HA_ACCESS_TOKEN, token.trim()).apply()
+    }
+
+    fun clearHomeAssistantToken() {
+        prefs.edit().remove(KEY_HA_ACCESS_TOKEN).apply()
+    }
+
+    fun hasNativeCameraStream(): Boolean = nativeCameraStream().isNotEmpty()
+
+    /** RTSP address (may hold a password) the first camera card plays directly; empty = through Home Assistant. */
+    fun nativeCameraStream(): String = prefs.getString(KEY_NATIVE_CAMERA_STREAM, "").orEmpty()
+
+    fun setNativeCameraStream(url: String) {
+        require(isValidCameraStream(url)) { "Enter an rtsp:// or rtsps:// camera address" }
+        prefs.edit().putString(KEY_NATIVE_CAMERA_STREAM, url).apply()
+    }
+
+    fun clearNativeCameraStream() {
+        prefs.edit().remove(KEY_NATIVE_CAMERA_STREAM).apply()
+    }
+
+    /** The last Home Assistant dashboard config the native screen drew, if it was for [path]. */
+    fun nativeDashboardCache(path: String): String? =
+        prefs.getString(KEY_NATIVE_DASHBOARD_CACHE, null)
+            ?.takeIf { prefs.getString(KEY_NATIVE_DASHBOARD_CACHE_PATH, null) == path }
+
+    /** Keeps [json] (a `lovelace/config` result: entity IDs and layout, no secrets) for boot and offline use. */
+    fun setNativeDashboardCache(path: String, json: String) {
+        prefs.edit().putString(KEY_NATIVE_DASHBOARD_CACHE_PATH, path).putString(KEY_NATIVE_DASHBOARD_CACHE, json).apply()
     }
 
     fun hasMqttPassword(): Boolean = !prefs.getString(KEY_MQTT_PASSWORD, null).isNullOrEmpty()
@@ -828,6 +922,9 @@ class KioskPreferences(context: Context) {
             put("browserEngine", settings.browserEngine.name)
             put("homeAssistantUrl", settings.homeAssistantUrl)
             put("dashboardPath", settings.dashboardPath)
+            put("nativeDashboard", settings.nativeDashboard)
+            put("nativeDashboardPath", settings.nativeDashboardPath)
+            put("nativeAgendaFollowsCard", settings.nativeAgendaFollowsCard)
             put("appendKiosk", settings.appendKiosk)
             put("reloadIntervalSeconds", settings.reloadIntervalSeconds)
             put("keepScreenOn", settings.keepScreenOn)
@@ -844,6 +941,8 @@ class KioskPreferences(context: Context) {
             put("updateCheckIntervalHours", settings.updateCheckIntervalHours)
             put("allowMixedContent", settings.allowMixedContent)
             put("allowThirdPartyCookies", settings.allowThirdPartyCookies)
+            put("builtInCardsOnly", settings.builtInCardsOnly)
+            put("homeAssistantKioskMode", settings.homeAssistantKioskMode)
             put("autoplayEnabled", settings.autoplayEnabled)
             put("desktopMode", settings.desktopMode)
             put("customUserAgent", settings.customUserAgent)
@@ -867,6 +966,7 @@ class KioskPreferences(context: Context) {
             put("ambientBackgroundUrl", settings.ambientBackgroundUrl)
             put("ambientPhotoIntervalSeconds", settings.ambientPhotoIntervalSeconds)
             put("ambientWeatherLocation", settings.ambientWeatherLocation)
+            put("ambientWeatherEntity", settings.ambientWeatherEntity)
             put("ambientDimAfterSeconds", settings.ambientDimAfterSeconds)
             put("ambientBrightnessPercent", settings.ambientBrightnessPercent)
             put("ambientFollowSystemBrightness", settings.ambientFollowSystemBrightness)
@@ -903,6 +1003,9 @@ class KioskPreferences(context: Context) {
             browserEngine = BrowserEngine.fromStoredValue(json.optString("browserEngine")),
             homeAssistantUrl = json.optString("homeAssistantUrl", current.homeAssistantUrl),
             dashboardPath = json.optString("dashboardPath", current.dashboardPath),
+            nativeDashboard = json.optBoolean("nativeDashboard", current.nativeDashboard),
+            nativeDashboardPath = json.optString("nativeDashboardPath", current.nativeDashboardPath),
+            nativeAgendaFollowsCard = json.optBoolean("nativeAgendaFollowsCard", current.nativeAgendaFollowsCard),
             appendKiosk = json.optBoolean("appendKiosk", current.appendKiosk),
             reloadIntervalSeconds = json.optInt("reloadIntervalSeconds", current.reloadIntervalSeconds),
             keepScreenOn = json.optBoolean("keepScreenOn", current.keepScreenOn),
@@ -925,6 +1028,8 @@ class KioskPreferences(context: Context) {
                 "allowThirdPartyCookies",
                 current.allowThirdPartyCookies
             ),
+            builtInCardsOnly = json.optBoolean("builtInCardsOnly", current.builtInCardsOnly),
+            homeAssistantKioskMode = json.optBoolean("homeAssistantKioskMode", current.homeAssistantKioskMode),
             autoplayEnabled = json.optBoolean("autoplayEnabled", current.autoplayEnabled),
             desktopMode = json.optBoolean("desktopMode", current.desktopMode),
             customUserAgent = json.optString("customUserAgent", current.customUserAgent),
@@ -975,6 +1080,7 @@ class KioskPreferences(context: Context) {
                 "ambientWeatherLocation",
                 current.ambientWeatherLocation
             ),
+            ambientWeatherEntity = json.optString("ambientWeatherEntity", current.ambientWeatherEntity),
             ambientDimAfterSeconds = json.optInt("ambientDimAfterSeconds", current.ambientDimAfterSeconds),
             ambientBrightnessPercent = json.optInt(
                 "ambientBrightnessPercent",
@@ -1067,6 +1173,15 @@ class KioskPreferences(context: Context) {
         private const val KEY_ADMIN_PASSWORD_HASH = "admin_password_hash"
         private const val KEY_HOME_ASSISTANT_URL = "home_assistant_url"
         private const val KEY_DASHBOARD_PATH = "dashboard_path"
+        private const val KEY_NATIVE_DASHBOARD = "native_dashboard"
+        private const val KEY_NATIVE_DASHBOARD_PATH = "native_dashboard_path"
+        private const val KEY_NATIVE_AGENDA_FOLLOWS_CARD = "native_agenda_follows_card"
+        private const val KEY_NATIVE_DASHBOARD_CACHE = "native_dashboard_cache"
+        private const val KEY_NATIVE_DASHBOARD_CACHE_PATH = "native_dashboard_cache_path"
+        private const val KEY_HA_ACCESS_TOKEN = "ha_access_token"
+        // ponytail: pre-release keys of the fixed native layout; the stream URL held credentials.
+        private const val KEY_NATIVE_CAMERA_STREAM = "native_camera_stream"
+        private val OBSOLETE_KEYS = listOf("native_lights", "native_calendars")
         private const val KEY_APPEND_KIOSK = "append_kiosk"
         private const val KEY_RELOAD_INTERVAL_SECONDS = "reload_interval_seconds"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
@@ -1083,6 +1198,8 @@ class KioskPreferences(context: Context) {
         private const val KEY_UPDATE_CHECK_INTERVAL_HOURS = "update_check_interval_hours"
         private const val KEY_ALLOW_MIXED_CONTENT = "allow_mixed_content"
         private const val KEY_ALLOW_THIRD_PARTY_COOKIES = "allow_third_party_cookies"
+        private const val KEY_BUILT_IN_CARDS_ONLY = "built_in_cards_only"
+        private const val KEY_HA_KIOSK_MODE = "ha_kiosk_mode"
         private const val KEY_AUTOPLAY_ENABLED = "autoplay_enabled"
         private const val KEY_DESKTOP_MODE = "desktop_mode"
         private const val KEY_CUSTOM_USER_AGENT = "custom_user_agent"
@@ -1108,11 +1225,13 @@ class KioskPreferences(context: Context) {
         private const val KEY_AMBIENT_IMMICH_SHARE_URL = "ambient_immich_share_url"
         private const val KEY_AMBIENT_PHOTO_INTERVAL_SECONDS = "ambient_photo_interval_seconds"
         private const val KEY_AMBIENT_WEATHER_LOCATION = "ambient_weather_location"
+        private const val KEY_AMBIENT_WEATHER_ENTITY = "ambient_weather_entity"
         private const val KEY_AMBIENT_DIM_AFTER_SECONDS = "ambient_dim_after_seconds"
         private const val KEY_AMBIENT_BRIGHTNESS_PERCENT = "ambient_brightness_percent"
         private const val KEY_AMBIENT_FOLLOW_SYSTEM_BRIGHTNESS =
             "ambient_follow_system_brightness"
         private const val KEY_PRESENCE_WAKE_ENABLED = "presence_wake_enabled"
+        private const val KEY_SLIDESHOW_VIDEO_SOUND = "slideshow_video_sound"
         private const val KEY_PRESENCE_WAKE_COOLDOWN_SECONDS = "presence_wake_cooldown_seconds"
         private const val KEY_AUTO_DISCOVER_HOME_ASSISTANT = "auto_discover_home_assistant"
         private const val KEY_MQTT_ENABLED = "mqtt_enabled"
@@ -1140,12 +1259,17 @@ class KioskPreferences(context: Context) {
         private val KIOSK_QUERY_REGEX = Regex("([?&])kiosk(=|&|$)")
         private const val PASSWORD_HASH_PREFIX = "pbkdf2_sha256"
         private const val PBKDF2_ITERATIONS = 120_000
+        private const val PBKDF2_MIN_ITERATIONS = 10_000
+        private const val PBKDF2_TARGET_MS = 500L
+        private const val PBKDF2_CALIBRATION_ITERATIONS = 2_000
         private const val PBKDF2_KEY_LENGTH_BITS = 256
         private const val PBKDF2_SALT_BYTES = 16
 
         val DEFAULT_BROWSER_ENGINE = BrowserEngine.WEBVIEW
         const val DEFAULT_HOME_ASSISTANT_URL = "http://homeassistant.local:8123"
         const val DEFAULT_DASHBOARD_PATH = ""
+        const val DEFAULT_NATIVE_DASHBOARD = false
+        const val DEFAULT_NATIVE_AGENDA_FOLLOWS_CARD = true
         const val DEFAULT_APPEND_KIOSK = false
         const val DEFAULT_RELOAD_INTERVAL_SECONDS = 20
         const val DEFAULT_KEEP_SCREEN_ON = true
@@ -1163,6 +1287,8 @@ class KioskPreferences(context: Context) {
         const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
         const val DEFAULT_ALLOW_MIXED_CONTENT = true
         const val DEFAULT_ALLOW_THIRD_PARTY_COOKIES = false
+        const val DEFAULT_BUILT_IN_CARDS_ONLY = false
+        const val DEFAULT_HA_KIOSK_MODE = false
         const val DEFAULT_AUTOPLAY_ENABLED = true
         const val DEFAULT_DESKTOP_MODE = false
         const val DEFAULT_CUSTOM_USER_AGENT = ""
@@ -1275,6 +1401,15 @@ class KioskPreferences(context: Context) {
             }.getOrDefault(false)
         }
 
+        /** A Home Assistant dashboard `url_path` (lowercase, digits, `-`, `_`), or empty for none. */
+        fun isValidDashboardPath(value: String): Boolean = Regex("^[a-z0-9_-]{0,64}$").matches(value)
+
+        /** An rtsp:// or rtsps:// address with a host, as the native screen's camera card plays it. */
+        fun isValidCameraStream(value: String): Boolean = value.length <= 2048 && runCatching {
+            val uri = java.net.URI(value)
+            uri.scheme?.lowercase() in setOf("rtsp", "rtsps") && !uri.host.isNullOrEmpty()
+        }.getOrDefault(false)
+
         fun isValidRepoSlug(value: String): Boolean {
             return Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(value.trim())
         }
@@ -1298,11 +1433,25 @@ class KioskPreferences(context: Context) {
 
         private fun createPbkdf2Hash(rawPassword: String): String {
             val salt = ByteArray(PBKDF2_SALT_BYTES).also { SecureRandom().nextBytes(it) }
-            val derived = pbkdf2(rawPassword, salt, PBKDF2_ITERATIONS)
+            val iterations = pbkdf2Iterations
+            val derived = pbkdf2(rawPassword, salt, iterations)
             val encodedSalt = Base64.encodeToString(salt, Base64.NO_WRAP)
             val encodedHash = Base64.encodeToString(derived, Base64.NO_WRAP)
-            return "$PASSWORD_HASH_PREFIX:$PBKDF2_ITERATIONS:$encodedSalt:$encodedHash"
+            return "$PASSWORD_HASH_PREFIX:$iterations:$encodedSalt:$encodedHash"
         }
+
+        // Hashing runs on the UI thread, and 120k rounds take about 7 s on a Cortex-A7 photo frame
+        // (Denver PFF-1082). Each hash stores its own count, so the work factor is tuned per device:
+        // about PBKDF2_TARGET_MS per hash, never below PBKDF2_MIN_ITERATIONS.
+        private val pbkdf2Iterations: Int by lazy {
+            val start = System.nanoTime()
+            pbkdf2("calibration", ByteArray(PBKDF2_SALT_BYTES), PBKDF2_CALIBRATION_ITERATIONS)
+            calibratedIterations(PBKDF2_CALIBRATION_ITERATIONS, (System.nanoTime() - start) / 1_000_000)
+        }
+
+        internal fun calibratedIterations(sampleIterations: Int, sampleMs: Long): Int =
+            (sampleIterations * PBKDF2_TARGET_MS / sampleMs.coerceAtLeast(1))
+                .coerceIn(PBKDF2_MIN_ITERATIONS.toLong(), PBKDF2_ITERATIONS.toLong()).toInt()
 
         private fun verifyPbkdf2Password(stored: String, rawPassword: String): Boolean {
             val parts = stored.split(':')
@@ -1328,13 +1477,33 @@ class KioskPreferences(context: Context) {
             return parts[1].toIntOrNull()
         }
 
-        private fun pbkdf2(rawPassword: String, salt: ByteArray, iterations: Int): ByteArray {
-            val spec = PBEKeySpec(rawPassword.toCharArray(), salt, iterations, PBKDF2_KEY_LENGTH_BITS)
-            return try {
-                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-            } finally {
-                spec.clearPassword()
+        // PBKDF2-HMAC-SHA256 (RFC 8018) on top of Mac, because SecretKeyFactory's
+        // "PBKDF2WithHmacSHA256" only exists from API 26. Output matches it byte for byte.
+        internal fun pbkdf2(rawPassword: String, salt: ByteArray, iterations: Int): ByteArray {
+            val password = rawPassword.toByteArray(Charsets.UTF_8)
+            val mac = Mac.getInstance("HmacSHA256")
+            // SecretKeySpec rejects an empty key; HMAC zero-pads keys, so one zero byte is the same key.
+            mac.init(SecretKeySpec(if (password.isEmpty()) ByteArray(1) else password, "HmacSHA256"))
+            password.fill(0)
+
+            val out = ByteArray(PBKDF2_KEY_LENGTH_BITS / 8)
+            var block = 1
+            var offset = 0
+            while (offset < out.size) {
+                mac.update(salt)
+                var u = mac.doFinal(
+                    byteArrayOf((block ushr 24).toByte(), (block ushr 16).toByte(), (block ushr 8).toByte(), block.toByte())
+                )
+                val t = u.copyOf()
+                repeat(iterations - 1) {
+                    u = mac.doFinal(u)
+                    for (i in t.indices) t[i] = (t[i].toInt() xor u[i].toInt()).toByte()
+                }
+                t.copyInto(out, offset, 0, minOf(t.size, out.size - offset))
+                offset += t.size
+                block++
             }
+            return out
         }
 
         private fun hashLegacyPassword(raw: String): String {

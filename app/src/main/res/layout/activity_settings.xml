@@ -356,6 +356,76 @@
                                             android:maxLines="1" />
                                     </com.google.android.material.textfield.TextInputLayout>
 
+                                    <com.google.android.material.switchmaterial.SwitchMaterial
+                                        android:id="@+id/switch_native_dashboard"
+                                        style="@style/Widget.WallMode.SettingSwitch"
+                                        android:text="@string/native_dashboard" />
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        style="@style/Widget.WallMode.SettingsTextInput"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="10dp"
+                                        android:hint="@string/native_dashboard_path">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/input_native_dashboard_path"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="textUri|textNoSuggestions" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+
+                                    <com.google.android.material.switchmaterial.SwitchMaterial
+                                        android:id="@+id/switch_native_agenda_follows_card"
+                                        style="@style/Widget.WallMode.SettingSwitch"
+                                        android:text="@string/native_agenda_follows_card" />
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        style="@style/Widget.WallMode.SettingsTextInput"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="10dp"
+                                        android:hint="@string/ha_access_token">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/input_ha_access_token"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="textPassword"
+                                            android:maxLines="1" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_clear_ha_access_token"
+                                        style="@style/Widget.WallMode.Button.GlassOutlined"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="8dp"
+                                        android:text="@string/clear_ha_access_token" />
+
+                                    <com.google.android.material.textfield.TextInputLayout
+                                        style="@style/Widget.WallMode.SettingsTextInput"
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="10dp"
+                                        android:hint="@string/native_camera_stream">
+
+                                        <com.google.android.material.textfield.TextInputEditText
+                                            android:id="@+id/input_native_camera_stream"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:inputType="textPassword"
+                                            android:maxLines="1" />
+                                    </com.google.android.material.textfield.TextInputLayout>
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_clear_native_camera_stream"
+                                        style="@style/Widget.WallMode.Button.GlassOutlined"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="8dp"
+                                        android:text="@string/clear_native_camera_stream" />
+
                                     <TextView
                                         android:id="@+id/current_url_value"
                                         android:layout_width="match_parent"
@@ -1170,6 +1240,21 @@
                                                 android:maxLines="1" />
                                         </com.google.android.material.textfield.TextInputLayout>
 
+                                        <com.google.android.material.textfield.TextInputLayout
+                                            style="@style/Widget.WallMode.SettingsTextInput"
+                                            android:layout_width="match_parent"
+                                            android:layout_height="wrap_content"
+                                            android:layout_marginTop="8dp"
+                                            android:hint="@string/ambient_weather_entity">
+
+                                            <com.google.android.material.textfield.TextInputEditText
+                                                android:id="@+id/input_ambient_weather_entity"
+                                                android:layout_width="match_parent"
+                                                android:layout_height="wrap_content"
+                                                android:inputType="textNoSuggestions"
+                                                android:maxLines="1" />
+                                        </com.google.android.material.textfield.TextInputLayout>
+
                                         <TextView
                                             android:layout_width="match_parent"
                                             android:layout_height="wrap_content"
@@ -1400,6 +1485,16 @@
                                         android:id="@+id/switch_allow_third_party_cookies"
                                         style="@style/Widget.WallMode.SettingSwitch"
                                         android:text="@string/allow_third_party_cookies" />
+
+                                    <com.google.android.material.switchmaterial.SwitchMaterial
+                                        android:id="@+id/switch_built_in_cards_only"
+                                        style="@style/Widget.WallMode.SettingSwitch"
+                                        android:text="@string/built_in_cards_only" />
+
+                                    <com.google.android.material.switchmaterial.SwitchMaterial
+                                        android:id="@+id/switch_ha_kiosk_mode"
+                                        style="@style/Widget.WallMode.SettingSwitch"
+                                        android:text="@string/ha_kiosk_mode" />
 
                                     <com.google.android.material.switchmaterial.SwitchMaterial
                                         android:id="@+id/switch_autoplay"

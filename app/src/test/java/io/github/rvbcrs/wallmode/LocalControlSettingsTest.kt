@@ -16,12 +16,12 @@ class LocalControlSettingsTest {
 
     private val current = KioskSettings(
         browserEngine = BrowserEngine.WEBVIEW, homeAssistantUrl = "http://dashboard.local",
-        dashboardPath = "/main", appendKiosk = false, reloadIntervalSeconds = 90,
+        dashboardPath = "/main", nativeDashboard = false, nativeDashboardPath = "", nativeAgendaFollowsCard = true, appendKiosk = false, reloadIntervalSeconds = 90,
         keepScreenOn = true, autoStartOnBoot = true, fullscreen = true,
         themeMode = ThemeMode.DARK, lockTaskMode = false, autoReloadOnFailure = true,
         watchdogEnabled = true, watchdogPingPath = "/", watchdogPingIntervalSeconds = 30,
         updatesEnabled = false, updatesRepo = "test/repo", updateCheckIntervalHours = 24,
-        allowMixedContent = true, allowThirdPartyCookies = true, autoplayEnabled = true,
+        allowMixedContent = true, allowThirdPartyCookies = true, builtInCardsOnly = true, homeAssistantKioskMode = true, autoplayEnabled = true,
         desktopMode = false, customUserAgent = "", requirePasswordForExitOnly = false,
         adminUnlockTimeoutMinutes = 5, adminButtonCorner = AdminButtonCorner.BOTTOM_LEFT,
         scheduleProfilesEnabled = true, homeStartHour = 6, wallStartHour = 10, nightStartHour = 21,
@@ -30,12 +30,26 @@ class LocalControlSettingsTest {
         ambientModeEnabled = false, ambientScreensaverEnabled = false,
         ambientScene = AmbientScene.GLOW_CLOCK, ambientBackgroundMode = AmbientBackgroundMode.BUNDLED_VIDEO,
         ambientBackgroundUrl = "", ambientImmichShareUrl = "", ambientPhotoIntervalSeconds = 30,
-        ambientWeatherLocation = "Warnsveld", ambientDimAfterSeconds = 60, ambientBrightnessPercent = 25,
+        ambientWeatherLocation = "Warnsveld", ambientWeatherEntity = "weather.iwarns60", ambientDimAfterSeconds = 60, ambientBrightnessPercent = 25,
         ambientFollowSystemBrightness = false, presenceWakeEnabled = true, presenceWakeCooldownSeconds = 10,
         autoDiscoverHomeAssistant = false, mqttEnabled = true, mqttBrokerHost = "mqtt.local",
         mqttBrokerPort = 1883, mqttUseTls = false, mqttUsername = "tablet",
         localControlEnabled = true, localControlPort = 8099, localControlPreviewEnabled = false
     )
+
+    @Test
+    fun dashboardPathValidation() {
+        listOf("wallmode-frame", "lovelace", "", "dashboard_1").forEach { assertTrue(it, KioskPreferences.isValidDashboardPath(it)) }
+        listOf("Wallmode", "a b", "../x", "/wallmode", "x".repeat(65)).forEach { assertFalse(it, KioskPreferences.isValidDashboardPath(it)) }
+    }
+
+    @Test
+    fun cameraStreamValidation() {
+        listOf("rtsp://cam:pw@192.168.0.71:554/cam-voortuin-camera", "rtsps://nvr.local:7441/abc?enableSrtp", "RTSP://10.0.0.2/live")
+            .forEach { assertTrue(it, KioskPreferences.isValidCameraStream(it)) }
+        listOf("", "http://192.168.0.71/x", "rtsp://", "rtsp:///path", "192.168.0.71:554/x", "rtsp://a b/x", "rtsp://h/" + "x".repeat(2048))
+            .forEach { assertFalse(it, KioskPreferences.isValidCameraStream(it)) }
+    }
 
     private fun params(section: String, settings: KioskSettings = current): MutableMap<String, String> =
         LocalControlSettings.fieldNames(section).mapNotNull { name ->

@@ -48,8 +48,11 @@ internal object LocalControlSettings {
         "dashboard" to listOf(
             Group("Dashboard source", listOf(
                 text(KioskSettings::homeAssistantUrl, "Dashboard / Home Assistant URL", "url") { s, v -> s.copy(homeAssistantUrl = v) },
-                text(KioskSettings::dashboardPath, "Dashboard path") { s, v -> s.copy(dashboardPath = v) }
-            )),
+                text(KioskSettings::dashboardPath, "Dashboard path") { s, v -> s.copy(dashboardPath = v) },
+                toggle(KioskSettings::nativeDashboard, "Native screen instead of the web dashboard") { s, v -> s.copy(nativeDashboard = v) },
+                text(KioskSettings::nativeDashboardPath, "Home Assistant dashboard for the native screen (URL path, e.g. wallmode-frame)") { s, v -> s.copy(nativeDashboardPath = v) },
+                toggle(KioskSettings::nativeAgendaFollowsCard, "Agenda follows the calendar card's view in Home Assistant (off: today and tomorrow)") { s, v -> s.copy(nativeAgendaFollowsCard = v) }
+            ), "The native screen draws that dashboard's first view itself: edit it in Home Assistant's dashboard editor. It needs a Home Assistant long-lived access token (below) and is much faster on slow devices."),
             Group("Loading & recovery", listOf(
                 number(KioskSettings::reloadIntervalSeconds, "Reload interval (seconds)",
                     KioskPreferences.MIN_RELOAD_INTERVAL_SECONDS..KioskPreferences.MAX_RELOAD_INTERVAL_SECONDS) { s, v -> s.copy(reloadIntervalSeconds = v) },
@@ -72,7 +75,8 @@ internal object LocalControlSettings {
                 toggle(KioskSettings::ambientModeEnabled, "Enable inactivity mode") { s, v -> s.copy(ambientModeEnabled = v) },
                 toggle(KioskSettings::ambientScreensaverEnabled, "Show screensaver instead of only dimming") { s, v -> s.copy(ambientScreensaverEnabled = v) },
                 choice(KioskSettings::ambientScene, "Screensaver scene", listOf(
-                    AmbientScene.AURORA_WEATHER to "Aurora weather", AmbientScene.GLOW_CLOCK to "Glow clock"
+                    AmbientScene.AURORA_WEATHER to "Aurora weather", AmbientScene.GLOW_CLOCK to "Glow clock",
+                    AmbientScene.PHOTO_FRAME to "Photo frame"
                 )) { s, v -> s.copy(ambientScene = v) },
                 choice(KioskSettings::ambientBackgroundMode, "Ambient background", listOf(
                     AmbientBackgroundMode.BUILT_IN to "Built-in effects",
@@ -86,8 +90,9 @@ internal object LocalControlSettings {
                 text(KioskSettings::ambientImmichShareUrl, "Full Immich share link", "url") { s, v -> s.copy(ambientImmichShareUrl = v) },
                 number(KioskSettings::ambientPhotoIntervalSeconds, "Change photo every (seconds)",
                     KioskPreferences.MIN_AMBIENT_PHOTO_INTERVAL_SECONDS..KioskPreferences.MAX_AMBIENT_PHOTO_INTERVAL_SECONDS) { s, v -> s.copy(ambientPhotoIntervalSeconds = v) },
-                text(KioskSettings::ambientWeatherLocation, "Weather location (city)") { s, v -> s.copy(ambientWeatherLocation = v) }
-            ), "For a photo clock, enable inactivity mode and screensaver, choose Immich album and paste its full share link. Custom media uses direct JPEG/PNG or muted H.264 MP4 URLs. Weather is used by Aurora weather."),
+                text(KioskSettings::ambientWeatherLocation, "Weather location (city)") { s, v -> s.copy(ambientWeatherLocation = v) },
+                text(KioskSettings::ambientWeatherEntity, "Home Assistant weather entity (replaces the city)") { s, v -> s.copy(ambientWeatherEntity = v) }
+            ), "For a photo clock, enable inactivity mode and screensaver, choose Immich album and paste its full share link. Custom media uses direct JPEG/PNG or muted H.264 MP4 URLs. Weather is used by Aurora weather and Photo frame."),
             Group("Screen appearance", listOf(
                 choice(KioskSettings::themeMode, "Appearance theme", listOf(
                     ThemeMode.SYSTEM to "System", ThemeMode.LIGHT to "Light", ThemeMode.DARK to "Dark"
@@ -122,6 +127,8 @@ internal object LocalControlSettings {
             Group("Page compatibility", listOf(
                 toggle(KioskSettings::allowMixedContent, "Allow mixed content (HTTP inside HTTPS)") { s, v -> s.copy(allowMixedContent = v) },
                 toggle(KioskSettings::allowThirdPartyCookies, "Allow third-party cookies") { s, v -> s.copy(allowThirdPartyCookies = v) },
+                toggle(KioskSettings::builtInCardsOnly, "Built-in dashboard cards only (skip custom card scripts)") { s, v -> s.copy(builtInCardsOnly = v) },
+                toggle(KioskSettings::homeAssistantKioskMode, "Home Assistant kiosk mode (hide sidebar and header)") { s, v -> s.copy(homeAssistantKioskMode = v) },
                 toggle(KioskSettings::autoplayEnabled, "Allow autoplay media") { s, v -> s.copy(autoplayEnabled = v) }
             )),
             Group("Desktop & user-agent", listOf(

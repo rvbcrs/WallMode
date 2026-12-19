@@ -116,6 +116,38 @@
 
     <string name="allow_mixed_content">Allow mixed content (HTTP inside HTTPS)</string>
     <string name="allow_third_party_cookies">Allow third-party cookies</string>
+    <string name="native_dashboard">Native screen instead of the web dashboard (fast on slow devices)</string>
+    <string name="native_dashboard_path">Home Assistant dashboard for the native screen (URL path, e.g. wallmode-frame)</string>
+    <string name="native_agenda_follows_card">Agenda follows the calendar card\'s view in Home Assistant (week, day or month); off shows today and tomorrow</string>
+    <string name="invalid_native_dashboard_path">The native screen dashboard must be a Home Assistant dashboard URL path, e.g. wallmode-frame</string>
+    <string name="native_dashboard_not_set">Choose a Home Assistant dashboard for this screen in WallMode settings.</string>
+    <string name="native_dashboard_not_found">Home Assistant dashboard \u201c%1$s\u201d was not found.</string>
+    <string name="native_dashboard_unsupported">Dashboard \u201c%1$s\u201d has no views WallMode can draw (auto-generated dashboards are not supported).</string>
+    <string name="native_card_unsupported">Card \u201c%1$s\u201d is not supported</string>
+    <string name="ha_access_token">Home Assistant long-lived access token (leave empty to keep)</string>
+    <string name="clear_ha_access_token">Remove saved token</string>
+    <string name="ha_access_token_cleared">Home Assistant token removed</string>
+    <string name="native_camera_stream">Camera stream for the native screen: rtsp:// address, played directly by the first camera card (leave empty to keep)</string>
+    <string name="clear_native_camera_stream">Remove saved camera stream</string>
+    <string name="native_camera_stream_cleared">Camera stream removed: camera cards use Home Assistant\'s stream</string>
+    <string name="invalid_camera_stream">Enter an rtsp:// or rtsps:// camera address</string>
+    <string name="native_loading">Loading…</string>
+    <string name="native_connecting">Connecting to Home Assistant…</string>
+    <string name="native_auth_failed">Home Assistant token missing or invalid. Set it in WallMode settings.</string>
+    <string name="native_disconnected">No connection to Home Assistant</string>
+    <string name="native_calendar_unavailable">Calendar unavailable</string>
+    <string name="native_no_events">No upcoming events</string>
+    <string name="native_all_day">All day</string>
+    <string name="native_light_on">On</string>
+    <string name="native_light_off">Off</string>
+    <string name="native_unavailable">Unavailable</string>
+    <string name="greeting_morning">Good morning</string>
+    <string name="greeting_afternoon">Good afternoon</string>
+    <string name="greeting_evening">Good evening</string>
+    <string name="greeting_night">Good night</string>
+    <string name="camera_live">LIVE</string>
+    <string name="ha_kiosk_mode">Home Assistant kiosk mode (hide sidebar and header)</string>
+    <string name="built_in_cards_only">Built-in dashboard cards only (skip custom card scripts; faster on slow devices)</string>
     <string name="allow_autoplay">Allow autoplay media</string>
     <string name="desktop_mode">Force desktop user-agent mode</string>
     <string name="custom_user_agent">Custom user-agent override (optional)</string>
@@ -149,6 +181,7 @@
     <string-array name="ambient_scenes">
         <item>Aurora weather</item>
         <item>Glow clock</item>
+        <item>Photo frame</item>
     </string-array>
     <string name="ambient_background">Ambient background</string>
     <string-array name="ambient_background_modes">
@@ -179,7 +212,8 @@
     <string name="ambient_preview_media_failed">This background could not be loaded. Showing the built-in effect instead.</string>
     <string name="action_card_publish_failed">Could not send the action. Check MQTT and try again.</string>
     <string name="ambient_weather_location">Weather location (city)</string>
-    <string name="ambient_weather_notice">Used only by Clock + weather. Weather data by Open-Meteo.</string>
+    <string name="ambient_weather_entity">Home Assistant weather entity (optional)</string>
+    <string name="ambient_weather_notice">Used by Clock + weather and Photo frame. A Home Assistant weather entity replaces the city; otherwise weather data by Open-Meteo.</string>
     <string name="ambient_dim_after_seconds">Start after idle (seconds)</string>
     <string name="ambient_brightness_percent">Fixed brightness (%)</string>
     <string name="ambient_follow_system_brightness">Adaptive ambient brightness</string>
@@ -316,4 +350,12 @@
     <string name="card_config_title">Tools and configuration</string>
     <string name="card_danger">Danger zone</string>
     <string name="card_danger_title">Reset WallMode settings</string>
+    <string name="camera_connecting">Connecting to camera…</string>
+    <string name="camera_unavailable">Camera unavailable</string>
+    <string name="quick_screen">Screen</string>
+    <string name="quick_led">LED ring</string>
+    <string name="quick_follow_photo">Follows photo</string>
+    <string name="quick_sound">Sound</string>
+    <string name="quick_video_sound">Video sound</string>
+    <string name="quick_brightness_permission">Allow WallMode to modify system settings to change the brightness</string>
 </resources>

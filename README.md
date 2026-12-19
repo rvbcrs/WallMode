@@ -10,7 +10,7 @@ WallMode is a free, open-source Android kiosk app for Home Assistant, GlassHome,
 
 Home Assistant is optional: any valid HTTP or HTTPS dashboard can be used. Home Assistant users additionally get local server discovery, MQTT device discovery, telemetry, controls, and temporary event takeovers.
 
-WallMode targets Android 8.0 and newer. Its primary physical test device is the Lenovo ThinkSmart View.
+WallMode targets Android 6.0 and newer. Its primary physical test device is the Lenovo ThinkSmart View; Android 6 support is tested on a Denver PFF-1082 Frameo photo frame.
 
 > **Project status:** WallMode is in early development. Download a signed development APK from [Releases](https://github.com/rvbcrs/WallMode/releases). These pre-releases are not stable releases.
 
@@ -50,7 +50,7 @@ The hidden settings gesture, local control panel, and MQTT commands all operate 
 
 ## Requirements
 
-- Android 8.0 / API 26 or newer
+- Android 6.0 / API 23 or newer
 - A functional Android System WebView installation
 - Network access to the configured dashboard
 - Camera permission only when camera-motion wake or dashboard camera access is needed
@@ -117,6 +117,34 @@ The configurable reload interval is the delay before retrying after a load failu
 
 Discovery is only a convenience and is limited to the standard Home Assistant port; a URL can always be entered manually.
 
+### Native screen from a Home Assistant dashboard
+
+On slow devices the Home Assistant frontend itself is the bottleneck: it processes every entity on every state change. The **native screen** replaces the dashboard WebView with a screen WallMode draws itself, from a normal Home Assistant dashboard you build with Home Assistant's own dashboard editor.
+
+Set **Home Assistant dashboard for the native screen** to the dashboard's URL path (for `http://homeassistant.local:8123/wallmode-frame/home` that is `wallmode-frame`; `lovelace` is the default dashboard), plus a Home Assistant **long-lived access token** (Home Assistant profile, Security tab). WallMode draws the dashboard's first view. When you save the dashboard in Home Assistant, the screen rebuilds within seconds. The last dashboard drawn is kept on the device, so the screen appears at once after a restart and stays usable while Home Assistant is unreachable.
+
+A sections view keeps its layout: `max_columns`, each section's `column_span`, and each card's width and height from its layout options (`grid_options`). A short row of sections keeps its empty space, as in Home Assistant. An agenda card without a fixed height fills the spare height of its section, a camera card is 16:9, and a view taller than the screen scrolls. Masonry views are split into three columns; a panel view shows its first card.
+
+| Home Assistant card | On the native screen |
+|---|---|
+| `clock` | Tile clock with a greeting and the date |
+| `calendar` | Events from its calendars for the card's view in Home Assistant, from today: a week for **List week** (`listWeek`), today for **Day** (`dayGridDay`), the rest of the month for **Month** (`dayGridMonth`, HA's default; listed, not drawn as a grid). Free days are skipped, as in Home Assistant. Turn off **Agenda follows the calendar card's view** in the native screen settings to always show today and tomorrow instead. Refreshed every 10 minutes and after a reconnect |
+| `tile` for `light` | Drawn like Home Assistant's tile: bulb icon (bulbs for a light group), name and brightness. Tap toggles. The **Brightness** feature (`light-brightness`) adds HA's brightness bar: tap or drag it. Icon and bar take the light's color |
+| `tile` for `switch`, `fan`, `input_boolean` | Tap toggles |
+| `tile` for `scene`, `script`, `button`, `input_button` | Tap runs it |
+| `tile` for anything else | Name and state with its unit |
+| `heading` | Section title |
+| `picture-entity`, `picture-glance` with a `camera.*` | Camera card (below) |
+| `vertical-stack`, `horizontal-stack`, `grid` | Their cards, in rows |
+
+Any other card shows as a small card naming its type, so you see what the native screen skips. Themes, card styling, visibility conditions, tap actions and icons are not used.
+
+The first camera card plays Home Assistant's HLS stream for that camera (a few seconds behind live), so any Home Assistant camera with streaming works without credentials on the device. To play a camera directly instead, with no delay and no load on Home Assistant, enter its `rtsp://` or `rtsps://` address under **Camera stream** in the native screen settings or the browser panel: the first camera card then plays that stream (the card's entity still supplies snapshots if the stream does not start). The address can hold a password, so like the token it is write-only, never exported and never logged. A camera without a stream, or whose stream does not start, shows a snapshot every 10 seconds, as do further camera cards (older devices decode one live video at a time). Cameras run only while the dashboard has the screen: they stop for the screensaver and for a camera takeover, and start again afterwards. Tap a camera to show it fullscreen for 60 seconds.
+
+The cards are translucent glass over a blurred copy of the last slideshow photo (a navy gradient until the slideshow has shown one). WallMode subscribes only to the dashboard's tile entities over Home Assistant's WebSocket API and reads calendars and snapshots over its REST API. The token is write-only in settings and the browser panel, is never exported, and is removed when the Home Assistant server changes. Use a token from a non-admin Home Assistant user where possible.
+
+MQTT, takeovers, banners, LED ring, and the ambient screensaver keep working as with the WebView dashboard.
+
 ### WebView profiles
 
 Both browser choices use the installed Android System WebView:
@@ -133,6 +161,8 @@ Additional page compatibility switches are available for:
 - Media autoplay
 - Desktop user agent
 - A fully custom user-agent string
+- **Built-in dashboard cards only**: script requests to the dashboard's own server that are not part of Home Assistant's frontend (HACS/Marketplace cards, `/local` scripts, integration-added modules) get an empty response. Home Assistant loads every registered resource on every dashboard, so on slow devices this roughly halves start-up time. Cards that need those scripts show as missing; use it with dashboards built from Home Assistant's own cards.
+- **Home Assistant kiosk mode**: hides Home Assistant's sidebar and dashboard header without a custom card. Use WallMode's hidden-settings gesture to leave the dashboard.
 
 WallMode enables JavaScript, DOM storage, image loading, and Android Safe Browsing. It disables popup windows and direct file/content access. Top-level remote navigation is limited to HTTP and HTTPS schemes.
 
@@ -173,7 +203,7 @@ Create the link in Immich as follows:
 
 1. Open the album in Immich and choose its share action.
 2. Create a public share link for that album.
-3. Turn **Allow upload**, **Allow download**, and **Show metadata** off.
+3. Turn **Allow upload** and **Allow download** off. The Photo frame scene shows each photo's date and place when Immich includes them; turn **Show metadata** off if you do not want that.
 4. Leave the password empty; password-protected Immich links are not supported.
 5. Create the link and copy the complete URL, including `https://` and the full `/share/...` path. Plain HTTP is accepted only for private LAN addresses such as `192.168.x.x` or `.local` hosts.
 6. On the tablet, set an admin password under **Device** if needed, then enable **Device → Browser Control Panel (LAN)** and apply it. Open the displayed panel URL on your phone or computer and sign in with the WallMode admin password.
@@ -192,9 +222,19 @@ Aurora Weather combines a large back-glow clock and date with the current temper
 
 Enter a city under **Display → Ambient display**. WallMode resolves the city and refreshes current conditions from Open-Meteo every 30 minutes while the weather scene is active. It shows current conditions, not a forecast or live weather imagery. Weather requires internet access; the dashboard itself can remain entirely local.
 
+To use your own weather station instead, set **Home Assistant weather entity** to a `weather.*` entity, for example `weather.iwarns60`. It replaces the city whenever the Home Assistant URL and token are set, and is read every 5 minutes over the local REST API, together with `sun.sun` for day and night. Weather then stays on your network.
+
 ### Glow Clock
 
 Glow Clock is a clock-only scene with a stronger light glow, weekday, date, seconds, and 60 subtle markers around the rounded clock frame. The marker for the current second pulses smoothly from dark orange to a bright flash and back. It does not make a weather request. Its time comes from the Android device clock.
+
+### Photo frame
+
+Photo frame is a full-screen slideshow in the style of the Google Nest Hub. Each photo fills the screen (cropped, no blurred bars) and crossfades in 800 ms. In the bottom-left corner it shows the short date, a large clock, and the current weather icon and temperature; the bottom-right corner shows the photo's date and place from Immich. A soft dark fade at the bottom keeps the text readable. Combine it with an Immich album background.
+
+Swipe sideways to go to the next or previous photo; a tap wakes the dashboard. Going back steps through the photos already shown.
+
+The clock uses Google Sans Flex (SIL Open Font License 1.1, license in the app's `assets/licenses`); the weather icons are Material Symbols (Apache License 2.0).
 
 ### Presence wake
 
@@ -264,11 +304,14 @@ Commands must be non-retained; QoS 1 is recommended. Unsupported, malformed, ove
 | `stop_announcement` | `PRESS` |
 | `ambient_brightness` | Integer `5`–`100` |
 | `ambient_timeout` | Integer `15`–`3600` |
-| `ambient_scene` | `Aurora weather` or `Glow clock` |
+| `ambient_scene` | `Aurora weather`, `Glow clock`, or `Photo frame` |
 | `profile` | `Home`, `Wall`, or `Night` |
 | `profile_schedule` | `ON` or `OFF` |
 | `browser_engine` | `Android WebView` or `Chromium-like` |
 | `display_mode` | `Dashboard`, `Dim`, or `Clock + weather` |
+| `led` | Home Assistant JSON-schema light command (Frameo LED ring only) |
+| `led_alert` | JSON described below (Frameo LED ring only) |
+| `led_follow_photo` | `ON` or `OFF` (Frameo LED ring only) |
 
 For example:
 
@@ -281,6 +324,27 @@ mosquitto_pub -h "$BROKER_HOST" -q 1 \
 ```
 
 Published current-page telemetry excludes credentials, query parameters, and URL fragments.
+
+### Quick panel
+
+Swipe down from the top edge of the screen, on the dashboard or over the slideshow, to pull down a quick panel with sliders for Android's screen brightness and media volume. The doorbell chime and spoken announcements follow the media volume; letting go of that slider plays the chime so you hear the level. On a frame with a Frameo LED ring it also has the ring's on/off switch, a brightness slider, seven color dots and the **Follows photo** switch; these send the same commands as Home Assistant, so the **LED ring** light stays in step. Tap beside the panel to close it. Over the slideshow, the panel does not wake the dashboard.
+
+The brightness slider needs Android's **Modify system settings** permission. The first time you touch it, WallMode opens that settings screen. Over adb you can grant it directly: `adb shell appops set io.github.rvbcrs.wallmode WRITE_SETTINGS allow`.
+
+### Frameo LED ring
+
+On Frameo photo frames with a serial LED ring (detected through the `ro.frameo.lights` system property and a writable `/dev/ttyS1`; verified on the Denver PFF-1082), WallMode adds an **LED ring** light with `Solid`, `Blink`, `Pulse`, and `Rainbow` effects and an **LED follows photo** switch. With **LED follows photo** on and no alert active, the ring takes each slideshow photo's color at the light's brightness, like Frameo's ambilight, also when the light is on; without a photo on screen it shows the light.
+
+WallMode drives the ring's controller directly and keeps the vendor light file in sync, so the frame's own LED service does not overwrite it. On Android 6–7 this needs the storage permission, which WallMode requests once.
+
+Alerts override the light and the photo color until cleared or expired. The highest `priority` wins; on a tie, the newest alert wins:
+
+```json
+{"action": "show", "id": "doorbell", "color": "#ff0000", "effect": "Blink", "brightness": 255, "priority": 80, "ttl": 30}
+{"action": "clear", "id": "doorbell"}
+```
+
+`color` may also be `[r, g, b]`. `effect` defaults to `Blink`, `brightness` to `255`, `priority` (0–100) to `50`. Omit `ttl` or use `0` to keep the alert until it is cleared; the maximum is `86400` seconds.
 
 ## Temporary event takeovers
 
@@ -342,6 +406,24 @@ The same response appears on the automatically discovered **Action response** MQ
 
 Use this entity in your own automations without subscribing to an MQTT topic. Match both the prompt ID and action ID, guard against startup/availability changes, and keep actions idempotent because MQTT QoS 1 is not exactly-once delivery. The [Home Assistant guide](homeassistant/README.md#action-response-entity) includes a safe example and a tablet-button test. The existing two-button blueprint remains compatible and still correlates replies using its run-specific card ID.
 
+## Live camera takeovers
+
+A camera takeover shows a live camera fullscreen, for example when the doorbell rings, and restores the previous page and display mode afterwards like any takeover. Tap the picture to close it early. While it shows, the LED ring pulses slowly in white at the takeover's priority, so a higher-priority `led_alert` still wins; the pulse stops when the takeover ends.
+
+Publish it through the `takeover` command with `kind` set to `camera` and either an RTSP `stream` or a Home Assistant camera `entity`:
+
+```bash
+mosquitto_pub -h 192.168.1.10 -u wallmode -P 'replace-me' \
+  -t "wallmode/$DEVICE_SUFFIX/command/takeover" \
+  -m '{"action":"show","kind":"camera","id":"doorbell","stream":"rtsp://user:password@192.168.1.65:554/doorbell","ttl":60,"priority":80,"chime":true}'
+```
+
+- `stream` (`rtsp://` only) is played directly with hardware decoding, over TCP and with at most two seconds of buffer. This is real live video. Put the camera's credentials in the URL, URL-encoded when they contain `@ : / # %`. They travel in the MQTT payload, so use a read-only account for that one stream. WallMode does not log the URL.
+- `entity` (`camera.*`) is shown by polling the camera's snapshot with the Home Assistant token from the native screen settings. It refreshes only as often as the integration renews its snapshot, which for some cameras is every 15 seconds; prefer `stream` when the camera has one.
+- A portrait picture is fitted in the middle over a blurred copy of its first frame. If the camera cannot be reached, the screen says so and retries every 2 seconds until the takeover ends.
+- `"chime": true` plays a built-in two-tone ding-dong once as the camera appears, at the media volume (set it in the quick panel). The sound is synthesized for WallMode, so it carries no third-party license. A frame without a microphone, such as the Denver PFF-1082, cannot talk back through the doorbell.
+- `id`, `ttl`, `priority` and `{"action":"clear","id":"doorbell"}` follow the same rules as URL takeovers.
+
 ## Non-blocking notification banners
 
 A banner shows a short Aurora-styled notice over the current dashboard or screensaver without changing its URL, ambient state, or brightness. It uses the screen edge opposite the hidden admin corner so settings stay reachable. Other dashboard controls remain usable. A banner is independent of takeovers and spoken announcements.
@@ -364,6 +446,8 @@ There is one visible banner: a new notice replaces it and starts a fresh lifetim
 ```json
 {"action":"clear","id":"laundry"}
 ```
+
+On a frame with a Frameo LED ring, a new banner also blinks the ring for 3 seconds in its level color (info blue, success green, warning orange, error red). The blink is an LED alert with priority 0, so Home Assistant `led_alert`s stay on top.
 
 Banners are not queued or restored after an activity/app restart. They do not change the system volume or automatically start TTS. See the [Home Assistant test steps](homeassistant/README.md#notification-banner-test) for a safe first run.
 
@@ -475,6 +559,7 @@ Reset restores dashboard, display, browser, device, and system defaults while re
 
 - **Immersive fullscreen** hides Android system bars where the device permits it.
 - **Keep screen on** prevents normal sleep while WallMode is in the foreground.
+- **Home app**: WallMode registers as an Android home app, so it can replace the stock launcher (or the Frameo app on a photo frame) and comes back after Home presses and reboots.
 - **Start after boot** launches WallMode after Android sends the completed-boot event. Device-vendor background restrictions may still limit this.
 - **Lock task** uses Android's kiosk/pinning mechanism and requires suitable device-owner or system policy on fully managed devices.
 - **Exit kiosk** stops lock task when active, returns to the Android launcher, and can be password-protected.
@@ -483,13 +568,14 @@ Reset restores dashboard, display, browser, device, and system defaults while re
 ## Security and privacy
 
 - WallMode can run with a fully local dashboard and without a WallMode cloud service.
-- Aurora Weather contacts Open-Meteo only when configured and active.
+- Aurora Weather and Photo frame contact Open-Meteo only when a city is configured, no Home Assistant weather entity is set, and the scene is active.
 - Immich is contacted only when its album background is selected or previewed; the public share link remains device-local and is not exported or logged.
 - Update checks contact GitHub only when enabled or manually requested.
 - Support links open Buy Me a Coffee or GitHub Sponsors only after you choose to open them. WallMode does not process payments or embed donation trackers.
 - The local control panel and screen preview are disabled by default.
 - Admin passwords are salted and hashed with PBKDF2-HMAC-SHA256.
 - Passwords are omitted from configuration and diagnostics exports.
+- The Home Assistant access token for the native screen is stored only on the device, omitted from exports, and removed when the Home Assistant server changes.
 - MQTT credentials should be used with TLS; WallMode warns when credentials are configured over plaintext MQTT.
 - MQTT TLS uses Android's trust store; a self-signed broker certificate is not accepted unless the device trusts it.
 - MQTT command input and remote URLs are length-, type-, range-, and scheme-validated.

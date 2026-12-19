@@ -4,14 +4,21 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.text.TextPaint
+import android.text.TextUtils
+import android.text.format.DateFormat
+import android.text.format.DateUtils
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.SystemClock
@@ -21,9 +28,14 @@ import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.annotation.DrawableRes
+import androidx.core.content.res.ResourcesCompat
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -75,6 +87,46 @@ internal object AmbientWeatherClient {
         )
     }
 
+    /** Reads [entityId] (a `weather.*` entity) and `sun.sun` from Home Assistant; call off the main thread. */
+    fun fetchHomeAssistant(client: HomeAssistantClient, entityId: String): AmbientWeather {
+        val weather = client.fetchState(entityId)?.let(::JSONObject) ?: error("Weather entity unavailable")
+        val sun = client.fetchState("sun.sun")?.let { runCatching { JSONObject(it) }.getOrNull() }
+        return fromHomeAssistant(weather, sun)
+    }
+
+    /**
+     * A Home Assistant weather state (`{"state","attributes"}`) as [AmbientWeather], its condition mapped to
+     * the nearest WMO code so palette and icons work alike for both sources. [sun] is `sun.sun`'s state.
+     */
+    internal fun fromHomeAssistant(weather: JSONObject, sun: JSONObject?): AmbientWeather {
+        val condition = weather.optString("state")
+        val attributes = weather.optJSONObject("attributes") ?: JSONObject()
+        val reading = attributes.optDouble("temperature")
+        check(condition != "unavailable" && condition != "unknown" && reading.isFinite()) { "Weather entity unavailable" }
+        val celsius = if (attributes.optString("temperature_unit") == "°F") (reading - 32) * 5 / 9 else reading
+        val code = when (condition) {
+            "sunny", "clear-night" -> 0
+            "partlycloudy", "windy" -> 2
+            "cloudy", "windy-variant" -> 3
+            "fog" -> 45
+            "rainy" -> 61
+            "pouring" -> 65
+            "snowy-rainy" -> 66
+            "snowy", "hail" -> 71
+            "lightning", "lightning-rainy" -> 95
+            else -> -1
+        }
+        val isDay = condition != "clear-night" && sun?.optString("state") != "below_horizon"
+        return AmbientWeather(
+            temperatureC = celsius.roundToInt(),
+            weatherCode = code,
+            isDay = isDay,
+            location = attributes.optString("friendly_name").ifBlank { weather.optString("entity_id") },
+            condition = conditionFor(code),
+            message = messageFor(code)
+        )
+    }
+
     internal fun conditionFor(code: Int): String = when (code) {
         0 -> "Clear"
         1, 2 -> "Partly cloudy"
@@ -119,6 +171,35 @@ internal object AmbientWeatherClient {
     }
 }
 
+private val ABBREVIATION_DOT = Regex("(?<=\\p{L})\\.")
+
+/** Drops the dot after an abbreviated day or month ("dec." to "dec"), as the Nest Hub does; "17." keeps its dot. */
+internal fun withoutAbbreviationDots(date: String): String = date.replace(ABBREVIATION_DOT, "")
+
+/** "28 aug 2026, Warnsveld" (in the device's locale) for a photo's day and place; null when both are unknown. */
+internal fun photoCaption(takenOn: LocalDate?, place: String?, locale: Locale = Locale.getDefault()): String? {
+    val date = takenOn?.let {
+        withoutAbbreviationDots(
+            SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, "dMMMy"), locale)
+                .format(it.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli())
+        )
+    }
+    return listOfNotNull(date, place).joinToString(", ").ifEmpty { null }
+}
+
+/** The Material Symbols icon for a WMO weather code, or null when the code says nothing. */
+@DrawableRes
+internal fun weatherIcon(code: Int, isDay: Boolean): Int? = when (code) {
+    0 -> if (isDay) R.drawable.ic_weather_sunny else R.drawable.ic_weather_clear_night
+    1, 2 -> if (isDay) R.drawable.ic_weather_partly_cloudy_day else R.drawable.ic_weather_partly_cloudy_night
+    3 -> R.drawable.ic_weather_cloud
+    45, 48 -> R.drawable.ic_weather_foggy
+    in 51..67, in 80..82 -> R.drawable.ic_weather_rainy
+    in 71..77, in 85..86 -> R.drawable.ic_weather_snowy
+    in 95..99 -> R.drawable.ic_weather_thunderstorm
+    else -> null
+}
+
 class AmbientScreensaverView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -129,6 +210,16 @@ class AmbientScreensaverView @JvmOverloads constructor(
         IMAGE,
         VIDEO
     }
+
+    /**
+     * What the video layer plays: a muted looping background ([CustomMedia.VIDEO]), or, with [onEnd],
+     * one slideshow video over its poster photo that plays once with sound and then holds its last frame.
+     */
+    private class VideoPlayback(
+        val source: String,
+        val headers: Map<String, String> = emptyMap(),
+        val onEnd: (() -> Unit)? = null
+    )
 
     private val customImages = Array(2) {
         ImageView(context).apply {
@@ -183,7 +274,7 @@ class AmbientScreensaverView @JvmOverloads constructor(
     }
     private val content = AmbientScreensaverContentView(context)
     private var customMedia = CustomMedia.NONE
-    private var customVideoUrl: String? = null
+    private var customVideoPlayback: VideoPlayback? = null
     private var customVideoWidth = 0
     private var customVideoHeight = 0
     private var customVideoPrepared = false
@@ -205,6 +296,19 @@ class AmbientScreensaverView @JvmOverloads constructor(
             content.photoClockMode = value
         }
 
+    /** Whether slideshow videos play with sound; a change applies to the one playing. */
+    var videoSound: Boolean = true
+        set(value) {
+            field = value
+            if (customVideoPlayback?.onEnd != null) customPlayer?.runCatching { setSlideshowVolume(this) }
+        }
+
+    /** Accent color of each photo as it is shown; null once photos are cleared (LED ring). */
+    var onPhotoColor: ((Int?) -> Unit)? = null
+
+    /** Gets each shown photo as a small blurred backdrop (see [FrameoLook.backdrop]); it owns the bitmap. */
+    var onBackdrop: ((Bitmap) -> Unit)? = null
+
     init {
         setBackgroundColor(Color.rgb(2, 11, 17))
         val matchParent = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -217,7 +321,7 @@ class AmbientScreensaverView @JvmOverloads constructor(
 
     fun useBuiltInBackground() {
         customMedia = CustomMedia.NONE
-        customVideoUrl = null
+        customVideoPlayback = null
         customVideoGeneration++
         stopCustomVideo()
         clearCustomImages()
@@ -230,16 +334,26 @@ class AmbientScreensaverView @JvmOverloads constructor(
         showClouds(scene == AmbientScene.AURORA_WEATHER && hasCloudVideo(lastWeather?.weatherCode))
     }
 
-    fun showCustomImage(bitmap: Bitmap, animate: Boolean = true) {
+    /** Shows [bitmap]; [caption] (photo date and place) is drawn with the Photo frame clock. */
+    fun showCustomImage(bitmap: Bitmap, animate: Boolean = true, caption: String? = null) {
+        endSlideshowVideo()
+        content.photoCaption = caption
         customMedia = CustomMedia.IMAGE
-        customVideoUrl = null
+        customVideoPlayback = null
         customVideoGeneration++
         stopCustomVideo()
         showClouds(false)
         customVideo.visibility = GONE
+        val accent = accentFromBitmap(bitmap)
+        val w = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        onBackdrop?.let { it(FrameoLook.backdrop(bitmap, w, h)) }
+        // Every scene fills the screen (center-crop), like the Nest Hub: no blurred bars beside photos.
         crossfadeToCustomImage(bitmap, animate)
-        content.accentColor = accentFromBitmap(bitmap)
-        customScrim.visibility = VISIBLE
+        content.accentColor = accent
+        onPhotoColor?.invoke(content.accentColor)
+        // The scrim only keeps clock text readable; a pure photo frame shows photos untouched.
+        customScrim.visibility = if (scene == AmbientScene.PHOTO_FRAME) GONE else VISIBLE
     }
 
     private fun crossfadeToCustomImage(bitmap: Bitmap, animate: Boolean) {
@@ -268,15 +382,28 @@ class AmbientScreensaverView @JvmOverloads constructor(
             return
         }
 
-        incoming.animate().alpha(1f).setDuration(PHOTO_CROSSFADE_MS).start()
-        outgoing.animate().alpha(0f).setDuration(PHOTO_CROSSFADE_MS).withEndAction {
+        val finish = Runnable {
             if (generation == customImageGeneration && activeCustomImageIndex == incomingIndex) {
                 clearCustomImage(outgoingIndex, except = bitmap)
             }
-        }.start()
+        }
+        if (scene == AmbientScene.PHOTO_FRAME) {
+            // Frameo blends the new photo over the old one: fade whichever image is on top, keep the other opaque.
+            if (incomingIndex > outgoingIndex) {
+                incoming.animate().alpha(1f).setDuration(FrameoLook.CROSSFADE_MS).withEndAction(finish).start()
+            } else {
+                incoming.alpha = 1f
+                outgoing.animate().alpha(0f).setDuration(FrameoLook.CROSSFADE_MS).withEndAction(finish).start()
+            }
+            return
+        }
+        incoming.animate().alpha(1f).setDuration(PHOTO_CROSSFADE_MS).start()
+        outgoing.animate().alpha(0f).setDuration(PHOTO_CROSSFADE_MS).withEndAction(finish).start()
     }
 
     private fun clearCustomImages() {
+        content.photoCaption = null
+        onPhotoColor?.invoke(null)
         customImageGeneration++
         customImages.indices.forEach { clearCustomImage(it) }
         activeCustomImageIndex = 0
@@ -310,7 +437,7 @@ class AmbientScreensaverView @JvmOverloads constructor(
 
     fun showBundledImage() {
         customMedia = CustomMedia.IMAGE
-        customVideoUrl = null
+        customVideoPlayback = null
         customVideoGeneration++
         stopCustomVideo()
         showClouds(false)
@@ -337,14 +464,57 @@ class AmbientScreensaverView @JvmOverloads constructor(
 
     private fun showVideo(source: String) {
         customMedia = CustomMedia.VIDEO
-        customVideoUrl = source
+        customVideoPlayback = VideoPlayback(source)
         customVideoGeneration++
         stopCustomVideo()
         showClouds(false)
         clearCustomImages()
+        customVideo.animate().cancel()
+        customVideo.alpha = 1f
         customVideo.visibility = VISIBLE
         customScrim.visibility = VISIBLE
         customVideo.surfaceTexture?.let(::startCustomVideo)
+    }
+
+    /**
+     * Plays an album video over its poster, shown first with [showCustomImage]: once, with sound (media
+     * volume) unless [videoSound] is off, fading in at its first frame. [onEnd] runs when it has played or cannot play; the last
+     * frame stays until the next photo.
+     */
+    fun playSlideshowVideo(source: String, headers: Map<String, String>, onEnd: () -> Unit) {
+        if (customMedia != CustomMedia.IMAGE) return onEnd()
+        customVideoGeneration++
+        stopCustomVideo()
+        customVideoPlayback = VideoPlayback(source, headers, onEnd)
+        customVideo.animate().cancel()
+        customVideo.alpha = 0f // until the first frame: the view may still hold the previous video's
+        customVideo.visibility = VISIBLE
+        customVideo.surfaceTexture?.let(::startCustomVideo)
+    }
+
+    /** Stops a slideshow video where it is, for example when a camera takes the screen and the decoder. */
+    fun stopSlideshowVideo() {
+        val onEnd = customVideoPlayback?.onEnd ?: return
+        endSlideshowVideo()
+        onEnd()
+    }
+
+    /** Ends a slideshow video; its current frame replaces the poster photo, so the screen does not jump. */
+    private fun endSlideshowVideo() {
+        if (customVideoPlayback?.onEnd == null) return
+        if (customVideo.alpha > 0f) {
+            customVideo.bitmap?.let { frame ->
+                val previous = customImageBitmaps[activeCustomImageIndex]
+                customImage.setImageBitmap(frame)
+                customImageBitmaps[activeCustomImageIndex] = frame
+                previous?.takeIf { !it.isRecycled }?.recycle()
+            }
+        }
+        customVideoPlayback = null
+        customVideoGeneration++
+        stopCustomVideo()
+        customVideo.animate().cancel()
+        customVideo.visibility = GONE
     }
 
     fun releaseCustomMedia() {
@@ -388,8 +558,9 @@ class AmbientScreensaverView @JvmOverloads constructor(
         super.onVisibilityChanged(changedView, visibility)
         if (visibility == VISIBLE && cloudsVisible) cloudPlayer?.start() else cloudPlayer?.pause()
         if (customVideoPrepared) {
+            // A slideshow video only pauses: start() would replay it after its end.
             customPlayer?.runCatching {
-                if (visibility == VISIBLE && customMedia == CustomMedia.VIDEO) start() else pause()
+                if (visibility != VISIBLE) pause() else if (customMedia == CustomMedia.VIDEO) start()
             }
         }
     }
@@ -405,8 +576,13 @@ class AmbientScreensaverView @JvmOverloads constructor(
         canvas.clipRect(0, 0, width, height)
         canvas.drawColor(Color.rgb(2, 11, 17))
         when (customMedia) {
-            CustomMedia.IMAGE -> customImages.forEach { image ->
-                if (image.visibility == VISIBLE) image.draw(canvas)
+            CustomMedia.IMAGE -> {
+                customImages.forEach { image ->
+                    if (image.visibility == VISIBLE) image.draw(canvas)
+                }
+                if (customVideo.visibility == VISIBLE && customVideo.alpha > 0f) {
+                    drawTexturePreview(canvas, customVideo, 0f, 0f)
+                }
             }
             CustomMedia.VIDEO -> drawTexturePreview(canvas, customVideo, 0f, 0f)
             CustomMedia.NONE -> Unit
@@ -462,8 +638,8 @@ class AmbientScreensaverView @JvmOverloads constructor(
     }
 
     private fun startCustomVideo(surfaceTexture: SurfaceTexture) {
-        val url = customVideoUrl ?: return
-        if (customMedia != CustomMedia.VIDEO) return
+        val playback = customVideoPlayback ?: return
+        val onEnd = playback.onEnd
         stopCustomVideo()
         val generation = customVideoGeneration
         val surface = Surface(surfaceTexture)
@@ -472,13 +648,17 @@ class AmbientScreensaverView @JvmOverloads constructor(
         customPlayer = player
         runCatching {
             player.setSurface(surface)
-            if (url.startsWith("android.resource://")) {
-                player.setDataSource(context, Uri.parse(url))
-            } else {
-                player.setDataSource(url)
+            player.setDataSource(context, Uri.parse(playback.source), playback.headers)
+            player.isLooping = onEnd == null
+            if (onEnd == null) player.setVolume(0f, 0f) else setSlideshowVolume(player)
+            player.setOnInfoListener { current, what, _ ->
+                if (customPlayer === current && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    customVideo.animate().alpha(1f).setDuration(FrameoLook.CROSSFADE_MS).start()
+                }
+                false
             }
-            player.isLooping = true
-            player.setVolume(0f, 0f)
+            // Completion keeps the last frame on screen; the next photo replaces it.
+            player.setOnCompletionListener { current -> if (customPlayer === current) onEnd?.invoke() }
             player.setOnVideoSizeChangedListener { current, videoWidth, videoHeight ->
                 if (customPlayer === current) {
                     customVideoWidth = videoWidth
@@ -488,7 +668,7 @@ class AmbientScreensaverView @JvmOverloads constructor(
             }
             player.setOnPreparedListener { current ->
                 if (generation != customVideoGeneration || customPlayer !== current ||
-                    customMedia != CustomMedia.VIDEO
+                    customVideoPlayback !== playback
                 ) {
                     current.release()
                     return@setOnPreparedListener
@@ -510,6 +690,11 @@ class AmbientScreensaverView @JvmOverloads constructor(
         surface.release()
     }
 
+    private fun setSlideshowVolume(player: MediaPlayer) {
+        val volume = if (videoSound) 1f else 0f
+        player.setVolume(volume, volume)
+    }
+
     private fun stopCustomVideo() {
         customPlayer?.runCatching { release() }
         customPlayer = null
@@ -519,10 +704,15 @@ class AmbientScreensaverView @JvmOverloads constructor(
     }
 
     private fun fallbackFromCustomVideo() {
+        val onEnd = customVideoPlayback?.onEnd
         stopCustomVideo()
-        customMedia = CustomMedia.NONE
-        customVideoUrl = null
+        customVideoPlayback = null
         customVideo.visibility = GONE
+        if (onEnd != null) {
+            onEnd() // a slideshow video that cannot play leaves its poster photo
+            return
+        }
+        customMedia = CustomMedia.NONE
         customScrim.visibility = GONE
         showClouds(scene == AmbientScene.AURORA_WEATHER && hasCloudVideo(lastWeather?.weatherCode))
     }
@@ -656,6 +846,20 @@ private class AmbientScreensaverContentView(
     private val strongTypeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     private val regularTypeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
     private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+    private val overlayPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val overlayScrim = Paint()
+    private var overlayScrimHeight = 0f
+    private val digitBounds = Rect()
+    private val displayFont = ResourcesCompat.getFont(context, R.font.google_sans_display) ?: Typeface.DEFAULT
+    private val textFont = ResourcesCompat.getFont(context, R.font.google_sans_text) ?: Typeface.DEFAULT
+    private var weatherIconRes = 0
+    private var weatherIconDrawable: Drawable? = null
+    var photoCaption: String? = null
+        set(value) {
+            field = value
+            lastAccessibilityMinute = -1
+            invalidate()
+        }
     private val secondsFormatter = DateTimeFormatter.ofPattern(":ss")
     private var weather: AmbientWeather? = null
     private var weatherStatus = context.getString(R.string.screensaver_weather_loading)
@@ -720,6 +924,13 @@ private class AmbientScreensaverContentView(
 
         val now = ZonedDateTime.now()
         updateAccessibilityDescription(now)
+        if (scene == AmbientScene.PHOTO_FRAME) {
+            drawPhotoOverlay(canvas, now)
+            if (visibility == VISIBLE) {
+                postInvalidateDelayed(60_000L - now.second * 1_000L - now.nano / 1_000_000L)
+            }
+            return
+        }
         val padding = min(width, height) * 0.04f
         if (photoClockMode) {
             val photoCardWidth = width * 0.46f
@@ -750,6 +961,80 @@ private class AmbientScreensaverContentView(
                 postInvalidateDelayed(CLOCK_SECOND_DOT_FRAME_MS)
             } else {
                 postInvalidateOnAnimation()
+            }
+        }
+    }
+
+    /**
+     * The photo frame's clock, after the Nest Hub: bottom-left date, a large time with the weather beside
+     * it, and the photo's date and place bottom-right, over a soft dark fade so light photos stay readable.
+     */
+    private fun drawPhotoOverlay(canvas: Canvas, now: ZonedDateTime) {
+        val metrics = resources.displayMetrics
+        val dp = metrics.density
+        val sp = metrics.scaledDensity
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (overlayScrimHeight != h) {
+            overlayScrim.shader = LinearGradient(0f, h * 0.5f, 0f, h, 0, 0x80000000.toInt(), Shader.TileMode.CLAMP)
+            overlayScrimHeight = h
+        }
+        canvas.drawRect(0f, h * 0.5f, w, h, overlayScrim)
+
+        val margin = 40 * dp
+        val baseline = h - margin
+        val millis = now.toInstant().toEpochMilli()
+        val timeFlags = DateUtils.FORMAT_SHOW_TIME or
+            if (DateFormat.is24HourFormat(context)) DateUtils.FORMAT_24HOUR else DateUtils.FORMAT_12HOUR
+        val time = DateUtils.formatDateTime(context, millis, timeFlags)
+        overlayPaint.textAlign = Paint.Align.LEFT
+        overlayPaint.setShadowLayer(16 * dp, 0f, 2 * dp, 0x59000000)
+        overlayPaint.typeface = displayFont
+        overlayPaint.textSize = 128 * sp
+        canvas.drawText(time, margin, baseline, overlayPaint)
+        overlayPaint.getTextBounds("0", 0, 1, digitBounds)
+        val timeTop = baseline + digitBounds.top
+        var right = margin + overlayPaint.measureText(time)
+
+        val locale = Locale.getDefault()
+        val date = withoutAbbreviationDots(
+            SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, "EEEdMMM"), locale).format(millis)
+        )
+        overlayPaint.typeface = textFont
+        overlayPaint.textSize = 34 * sp
+        canvas.drawText(date, margin + 4 * dp, timeTop - 24 * dp, overlayPaint)
+
+        weather?.let { current ->
+            overlayPaint.typeface = displayFont
+            overlayPaint.textSize = 56 * sp
+            overlayPaint.getTextBounds("0", 0, 1, digitBounds)
+            val middle = baseline + digitBounds.top / 2f
+            var x = right + 28 * dp
+            weatherIcon(current.weatherCode, current.isDay)?.let { res ->
+                if (res != weatherIconRes) {
+                    weatherIconRes = res
+                    weatherIconDrawable = context.getDrawable(res)
+                }
+                val size = (56 * dp).toInt()
+                weatherIconDrawable?.run {
+                    setBounds(x.toInt(), (middle - size / 2f).toInt(), x.toInt() + size, (middle + size / 2f).toInt())
+                    draw(canvas)
+                }
+                x += size + 8 * dp
+            }
+            val temperature = "${current.temperatureC}°"
+            canvas.drawText(temperature, x, baseline, overlayPaint)
+            right = x + overlayPaint.measureText(temperature)
+        }
+
+        photoCaption?.let { caption ->
+            overlayPaint.typeface = textFont
+            overlayPaint.textSize = 18 * sp
+            overlayPaint.textAlign = Paint.Align.RIGHT
+            val room = w - margin - right - 32 * dp
+            if (room > 0) {
+                val fitted = TextUtils.ellipsize(caption, overlayPaint, room, TextUtils.TruncateAt.END).toString()
+                canvas.drawText(fitted, w - margin, baseline, overlayPaint)
             }
         }
     }
@@ -1122,10 +1407,11 @@ private class AmbientScreensaverContentView(
         lastAccessibilityMinute = minute
         val locale = Locale.getDefault()
         val date = now.format(DateTimeFormatter.ofPattern("EEEE d MMMM", locale))
-        val weatherText = weather?.takeIf { scene == AmbientScene.AURORA_WEATHER }?.let {
+        val weatherText = weather?.takeIf { scene != AmbientScene.GLOW_CLOCK }?.let {
             "${it.temperatureC} degrees, ${it.condition}, ${it.location}"
         } ?: weatherStatus.takeIf { scene == AmbientScene.AURORA_WEATHER }
-        contentDescription = listOfNotNull("${now.format(timeFormatter)}, $date", weatherText)
+        val captionText = photoCaption?.takeIf { scene == AmbientScene.PHOTO_FRAME }
+        contentDescription = listOfNotNull("${now.format(timeFormatter)}, $date", weatherText, captionText)
             .joinToString(". ")
     }
 }

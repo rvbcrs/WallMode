@@ -134,6 +134,51 @@ class MqttContractTest {
     }
 
     @Test
+    fun parsesCameraTakeoversWithASnapshotEntityOrAnRtspStream() {
+        fun parse(payload: String) = MqttContract.parseCommand("takeover", payload, retained = false)
+        assertEquals(
+            WallModeMqttCommand.ShowCamera("deurbel", entityId = "camera.voordeur_hd", stream = null, seconds = 60, priority = 80),
+            parse("""{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur_hd","ttl":60,"priority":80}""")
+        )
+        assertEquals(
+            WallModeMqttCommand.ShowCamera(
+                "deurbel",
+                entityId = null,
+                stream = "rtsp://nestunifi:geheim@192.168.0.65:554/main",
+                seconds = MqttContract.DEFAULT_TAKEOVER_SECONDS,
+                priority = MqttContract.DEFAULT_TAKEOVER_PRIORITY
+            ),
+            parse("""{"action":"show","kind":"camera","id":"deurbel","stream":"rtsp://nestunifi:geheim@192.168.0.65:554/main"}""")
+        )
+        assertEquals(
+            WallModeMqttCommand.ShowCamera("deurbel", "camera.voordeur_hd", null, 60, 80, chime = true),
+            parse("""{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur_hd","ttl":60,"priority":80,"chime":true}""")
+        )
+        listOf(
+            """{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur_hd","chime":"yes"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur_hd","chime":1}""",
+            """{"action":"show","kind":"camera","id":"deurbel"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","entity":"light.voordeur"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur/../../api/states"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","stream":"http://192.168.0.65/live"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","stream":"rtsp:///no-host"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","stream":"rtsp://host/a b"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur","url":"https://example.com"}""",
+            """{"action":"show","kind":"camera","id":"deurbel","entity":"camera.voordeur","ttl":4}""",
+            """{"action":"show","kind":"camera","id":"bad id","entity":"camera.voordeur"}"""
+        ).forEach { payload -> assertNull(payload, parse(payload)) }
+    }
+
+    @Test
+    fun rtspStreamUrlRule() {
+        assertTrue(MqttContract.isRtspUrl("rtsp://u:p@192.168.0.71:554/cam-voortuin-camera"))
+        assertFalse(MqttContract.isRtspUrl("http://x/y"))
+        assertFalse(MqttContract.isRtspUrl("rtsp:///nohost"))
+        assertFalse(MqttContract.isRtspUrl("rtsp://h/a b"))
+        assertFalse(MqttContract.isRtspUrl("rtsp://h/" + "a".repeat(504)))
+    }
+
+    @Test
     fun rejectsUnsafeOrMalformedActionCards() {
         val validAction = listOf(ActionCardAction("ok", "OK"))
         val invalidCards = listOf(

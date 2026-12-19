@@ -30,4 +30,29 @@ class ImmichPhotoSourceTest {
         assertFalse(isSameImmichOrigin(origin, URL("https://evil.example/api/shared-links/me")))
         assertFalse(isSameImmichOrigin(origin, URL("https://secret@photos.example/api/shared-links/me")))
     }
+
+    @Test
+    fun slideshowHistoryGoesBackAndForwardBeforeAskingForNewPhotos() {
+        val history = SlideshowHistory<String>(limit = 3)
+        assertNull(history.back())
+        assertNull(history.forward()) // nothing shown yet: a new photo is needed
+        history.add("a"); history.add("b"); history.add("c")
+        assertEquals("b", history.back())
+        assertEquals("a", history.back())
+        assertNull(history.back()) // the oldest: stay
+        assertEquals("b", history.forward())
+        assertEquals("c", history.forward())
+        assertNull(history.forward()) // at the newest: a new photo is needed
+        history.add("d") // over the limit: "a" drops
+        assertEquals("c", history.back())
+        assertEquals("b", history.back())
+        assertNull(history.back())
+    }
+
+    @Test
+    fun photoDatesDropAbbreviationDotsOnly() {
+        assertEquals("do 17 dec", withoutAbbreviationDots("do 17 dec."))
+        assertEquals("28 aug 2026", withoutAbbreviationDots("28 aug. 2026"))
+        assertEquals("Do, 17. Dez", withoutAbbreviationDots("Do., 17. Dez."))
+    }
 }

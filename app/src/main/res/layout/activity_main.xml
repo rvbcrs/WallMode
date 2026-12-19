@@ -10,6 +10,12 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <io.github.rvbcrs.wallmode.NativeDashboardView
+        android:id="@+id/native_dashboard"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/dashboard_fallback"
         android:layout_width="match_parent"
@@ -194,6 +200,15 @@
             </ScrollView>
         </com.google.android.material.card.MaterialCardView>
     </FrameLayout>
+
+    <!-- Live camera takeover (doorbell); tap anywhere to close. -->
+    <io.github.rvbcrs.wallmode.CameraTakeoverView
+        android:id="@+id/camera_takeover"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
 
     <!-- Hidden admin gesture zone: tap the configured corner 5 times to open settings. -->
     <View

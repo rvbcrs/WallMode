@@ -13,10 +13,14 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.graphics.Rect
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -68,6 +72,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ClipboardGuard.installIfBroken(this)
         prefs = KioskPreferences(this)
         prefs.applyThemeMode()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -89,6 +94,30 @@ class SettingsActivity : AppCompatActivity() {
         binding.railVersion.text = getString(R.string.wallmode_version, currentVersionName())
         markSaved()
         ensureDownloadReceiver()
+    }
+
+    private var tapDownX = 0f
+    private var tapDownY = 0f
+
+    // Android keeps the keyboard open when you tap next to a text field. On a landscape wall
+    // screen it covers half of the settings, so a tap (not a scroll) outside the field closes it.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { tapDownX = ev.rawX; tapDownY = ev.rawY }
+            MotionEvent.ACTION_UP -> {
+                val slop = ViewConfiguration.get(this).scaledTouchSlop
+                val isTap = Math.abs(ev.rawX - tapDownX) < slop && Math.abs(ev.rawY - tapDownY) < slop
+                // Focus has already moved by now, so tapping another field keeps the keyboard.
+                val field = currentFocus as? EditText
+                val bounds = Rect().also { field?.getGlobalVisibleRect(it) }
+                if (isTap && field != null && !bounds.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
+                    getSystemService(InputMethodManager::class.java)
+                        ?.hideSoftInputFromWindow(field.windowToken, 0)
+                }
+            }
+        }
+        return handled
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -139,6 +168,20 @@ class SettingsActivity : AppCompatActivity() {
             if (isBindingUi) return@setOnCheckedChangeListener
             updateMqttUiState()
             markDirty()
+        }
+
+        binding.btnClearHaAccessToken.setOnClickListener {
+            prefs.clearHomeAssistantToken()
+            binding.inputHaAccessToken.text?.clear()
+            binding.btnClearHaAccessToken.isEnabled = false
+            Toast.makeText(this, getString(R.string.ha_access_token_cleared), Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnClearNativeCameraStream.setOnClickListener {
+            prefs.clearNativeCameraStream()
+            binding.inputNativeCameraStream.text?.clear()
+            binding.btnClearNativeCameraStream.isEnabled = false
+            Toast.makeText(this, getString(R.string.native_camera_stream_cleared), Toast.LENGTH_SHORT).show()
         }
 
         binding.btnClearMqttPassword.setOnClickListener {
@@ -296,6 +339,10 @@ class SettingsActivity : AppCompatActivity() {
             binding.switchUpdatesEnabled,
             binding.switchAllowMixedContent,
             binding.switchAllowThirdPartyCookies,
+            binding.switchNativeDashboard,
+            binding.switchNativeAgendaFollowsCard,
+            binding.switchBuiltInCardsOnly,
+            binding.switchHaKioskMode,
             binding.switchAutoplay,
             binding.switchDesktopMode,
             binding.switchRequirePasswordForExitOnly,
@@ -320,6 +367,7 @@ class SettingsActivity : AppCompatActivity() {
         listOf(
             binding.inputHomeAssistantUrl,
             binding.inputDashboardPath,
+            binding.inputNativeDashboardPath,
             binding.inputReloadInterval,
             binding.inputWatchdogPath,
             binding.inputWatchdogInterval,
@@ -336,6 +384,7 @@ class SettingsActivity : AppCompatActivity() {
             binding.inputMaintenanceHour,
             binding.inputMaintenanceMinute,
             binding.inputAmbientWeatherLocation,
+            binding.inputAmbientWeatherEntity,
             binding.inputAmbientBackgroundUrl,
             binding.inputAmbientImmichShareUrl,
             binding.inputAmbientPhotoInterval,
@@ -351,6 +400,15 @@ class SettingsActivity : AppCompatActivity() {
             control.doAfterTextChanged {
                 if (!isBindingUi) markDirty()
             }
+        }
+        // Secret fields are cleared once stored, so only typing in them counts as a change.
+        listOf(
+            binding.inputHaAccessToken,
+            binding.inputNativeCameraStream,
+            binding.inputAdminPassword,
+            binding.inputAdminPasswordConfirm
+        ).forEach { control ->
+            control.doAfterTextChanged { if (!isBindingUi && !it.isNullOrEmpty()) markDirty() }
         }
 
         var lastCornerPosition = binding.spinnerAdminButtonCorner.selectedItemPosition
@@ -611,6 +669,11 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.inputHomeAssistantUrl.setText(settings.homeAssistantUrl)
         binding.inputDashboardPath.setText(settings.dashboardPath)
+        binding.switchNativeDashboard.isChecked = settings.nativeDashboard
+        binding.inputNativeDashboardPath.setText(settings.nativeDashboardPath)
+        binding.switchNativeAgendaFollowsCard.isChecked = settings.nativeAgendaFollowsCard
+        binding.btnClearHaAccessToken.isEnabled = prefs.hasHomeAssistantToken()
+        binding.btnClearNativeCameraStream.isEnabled = prefs.hasNativeCameraStream()
         binding.inputReloadInterval.setText(settings.reloadIntervalSeconds.toString())
         binding.switchAppendKiosk.isChecked = settings.appendKiosk
         binding.switchKeepScreenOn.isChecked = settings.keepScreenOn
@@ -631,6 +694,8 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.switchAllowMixedContent.isChecked = settings.allowMixedContent
         binding.switchAllowThirdPartyCookies.isChecked = settings.allowThirdPartyCookies
+        binding.switchBuiltInCardsOnly.isChecked = settings.builtInCardsOnly
+        binding.switchHaKioskMode.isChecked = settings.homeAssistantKioskMode
         binding.switchAutoplay.isChecked = settings.autoplayEnabled
         binding.switchDesktopMode.isChecked = settings.desktopMode
         binding.inputCustomUserAgent.setText(settings.customUserAgent)
@@ -662,6 +727,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.inputAmbientImmichShareUrl.setText(settings.ambientImmichShareUrl)
         binding.inputAmbientPhotoInterval.setText(settings.ambientPhotoIntervalSeconds.toString())
         binding.inputAmbientWeatherLocation.setText(settings.ambientWeatherLocation)
+        binding.inputAmbientWeatherEntity.setText(settings.ambientWeatherEntity)
         binding.inputAmbientDimAfter.setText(settings.ambientDimAfterSeconds.toString())
         binding.inputAmbientBrightness.setText(settings.ambientBrightnessPercent.toString())
         binding.switchAmbientFollowSystemBrightness.isChecked =
@@ -751,6 +817,9 @@ class SettingsActivity : AppCompatActivity() {
             themeMode = selectedTheme,
             homeAssistantUrl = binding.inputHomeAssistantUrl.text?.toString().orEmpty(),
             dashboardPath = binding.inputDashboardPath.text?.toString().orEmpty(),
+            nativeDashboard = binding.switchNativeDashboard.isChecked,
+            nativeDashboardPath = binding.inputNativeDashboardPath.text?.toString()?.trim().orEmpty(),
+            nativeAgendaFollowsCard = binding.switchNativeAgendaFollowsCard.isChecked,
             appendKiosk = binding.switchAppendKiosk.isChecked,
             reloadIntervalSeconds = reloadInterval,
             keepScreenOn = binding.switchKeepScreenOn.isChecked,
@@ -767,6 +836,8 @@ class SettingsActivity : AppCompatActivity() {
             updateCheckIntervalHours = updateInterval,
             allowMixedContent = binding.switchAllowMixedContent.isChecked,
             allowThirdPartyCookies = binding.switchAllowThirdPartyCookies.isChecked,
+            builtInCardsOnly = binding.switchBuiltInCardsOnly.isChecked,
+            homeAssistantKioskMode = binding.switchHaKioskMode.isChecked,
             autoplayEnabled = binding.switchAutoplay.isChecked,
             desktopMode = binding.switchDesktopMode.isChecked,
             customUserAgent = binding.inputCustomUserAgent.text?.toString().orEmpty(),
@@ -795,6 +866,7 @@ class SettingsActivity : AppCompatActivity() {
             ambientImmichShareUrl = binding.inputAmbientImmichShareUrl.text?.toString().orEmpty(),
             ambientPhotoIntervalSeconds = ambientPhotoInterval,
             ambientWeatherLocation = binding.inputAmbientWeatherLocation.text?.toString().orEmpty(),
+            ambientWeatherEntity = binding.inputAmbientWeatherEntity.text?.toString().orEmpty(),
             ambientDimAfterSeconds = ambientDimAfter,
             ambientBrightnessPercent = ambientBrightness,
             ambientFollowSystemBrightness = binding.switchAmbientFollowSystemBrightness.isChecked,
@@ -870,6 +942,16 @@ class SettingsActivity : AppCompatActivity() {
             return false
         }
 
+        if (!KioskPreferences.isValidDashboardPath(settings.nativeDashboardPath)) {
+            Toast.makeText(this, getString(R.string.invalid_native_dashboard_path), Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val enteredCameraStream = binding.inputNativeCameraStream.text?.toString()?.trim().orEmpty()
+        if (enteredCameraStream.isNotEmpty() && !KioskPreferences.isValidCameraStream(enteredCameraStream)) {
+            Toast.makeText(this, getString(R.string.invalid_camera_stream), Toast.LENGTH_SHORT).show()
+            return false
+        }
+
         val enteredMqttPassword = binding.inputMqttPassword.text?.toString().orEmpty()
         val keepsStoredMqttPassword = prefs.hasMqttPassword() &&
             MqttContract.brokerIdentity(
@@ -899,7 +981,22 @@ class SettingsActivity : AppCompatActivity() {
             return false
         }
 
+        // The save buttons also store an admin password typed in but not confirmed with its own button.
+        val adminPasswordEntered = !binding.inputAdminPassword.text.isNullOrEmpty() ||
+            !binding.inputAdminPasswordConfirm.text.isNullOrEmpty()
+        if (adminPasswordEntered && !saveAdminPassword()) return false
+
         prefs.save(settings)
+        binding.inputHaAccessToken.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { token ->
+            prefs.setHomeAssistantToken(token)
+            binding.inputHaAccessToken.text?.clear()
+        }
+        binding.btnClearHaAccessToken.isEnabled = prefs.hasHomeAssistantToken()
+        if (enteredCameraStream.isNotEmpty()) {
+            prefs.setNativeCameraStream(enteredCameraStream)
+            binding.inputNativeCameraStream.text?.clear()
+        }
+        binding.btnClearNativeCameraStream.isEnabled = prefs.hasNativeCameraStream()
         if (enteredMqttPassword.isNotEmpty()) {
             prefs.setMqttPassword(enteredMqttPassword)
             binding.inputMqttPassword.text?.clear()
@@ -1036,8 +1133,8 @@ class SettingsActivity : AppCompatActivity() {
                 View.GONE
             }
         binding.btnPreviewAmbient.visibility = if (screensaverSelected) View.VISIBLE else View.GONE
-        val weatherSelected = binding.spinnerAmbientScene.selectedItemPosition ==
-            AmbientScene.AURORA_WEATHER.ordinal
+        val weatherSelected = binding.spinnerAmbientScene.selectedItemPosition in
+            setOf(AmbientScene.AURORA_WEATHER.ordinal, AmbientScene.PHOTO_FRAME.ordinal)
         binding.ambientWeatherSettings.visibility =
             if (screensaverSelected && weatherSelected) View.VISIBLE else View.GONE
     }
@@ -1193,12 +1290,12 @@ class SettingsActivity : AppCompatActivity() {
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
                             val firstAsset = ImmichPhotoSource
-                                .loadAssetIds(settings.ambientImmichShareUrl)
+                                .loadAssets(settings.ambientImmichShareUrl)
                                 .getOrThrow()
                                 .randomOrNull()
                                 ?: error("Immich album contains no photos")
                             ImmichPhotoSource
-                                .loadThumbnail(settings.ambientImmichShareUrl, firstAsset)
+                                .loadThumbnail(settings.ambientImmichShareUrl, firstAsset.id)
                                 .getOrThrow()
                         }
                     }
@@ -1284,17 +1381,18 @@ class SettingsActivity : AppCompatActivity() {
         binding.btnClearMqttPassword.isEnabled = prefs.hasMqttPassword()
     }
 
-    private fun saveAdminPassword() {
+    /** Saves the entered admin password; false (with a toast) when it is too short or unconfirmed. */
+    private fun saveAdminPassword(): Boolean {
         val password = binding.inputAdminPassword.text?.toString().orEmpty().trim()
         val confirm = binding.inputAdminPasswordConfirm.text?.toString().orEmpty().trim()
 
         if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
             Toast.makeText(this, getString(R.string.password_too_short), Toast.LENGTH_SHORT).show()
-            return
+            return false
         }
         if (password != confirm) {
             Toast.makeText(this, getString(R.string.password_mismatch), Toast.LENGTH_SHORT).show()
-            return
+            return false
         }
 
         prefs.setAdminPassword(password)
@@ -1302,6 +1400,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.inputAdminPasswordConfirm.text?.clear()
         updateAdminPasswordStatus()
         Toast.makeText(this, getString(R.string.password_set_success), Toast.LENGTH_SHORT).show()
+        return true
     }
 
     private fun updateAdminPasswordStatus() {

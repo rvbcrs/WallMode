@@ -70,6 +70,19 @@ internal sealed interface WallModeMqttCommand {
         val seconds: Int,
         val priority: Int
     ) : WallModeMqttCommand
+    /**
+     * Fullscreen live camera, e.g. when the doorbell rings: an RTSP [stream] played directly, or else
+     * a Home Assistant camera [entityId] shown by snapshot. At least one is set. [chime] plays the
+     * built-in doorbell sound once as it appears.
+     */
+    data class ShowCamera(
+        val id: String,
+        val entityId: String?,
+        val stream: String?,
+        val seconds: Int,
+        val priority: Int,
+        val chime: Boolean = false
+    ) : WallModeMqttCommand
     data class Announce(val text: String, val volume: Int) : WallModeMqttCommand
     data class ShowBanner(val notice: BannerNotice) : WallModeMqttCommand
     data class ClearBanner(val id: String) : WallModeMqttCommand
@@ -82,6 +95,7 @@ internal sealed interface WallModeMqttCommand {
     data class SetProfileSchedule(val enabled: Boolean) : WallModeMqttCommand
     data class SetBrowserEngine(val engine: BrowserEngine) : WallModeMqttCommand
     data class SetDisplayMode(val mode: String) : WallModeMqttCommand
+    data class LightRing(val command: LightRingCommand) : WallModeMqttCommand
 }
 
 internal object MqttContract {
@@ -96,6 +110,7 @@ internal object MqttContract {
     const val ENGINE_CHROMIUM = "Chromium-like"
     const val SCENE_AURORA_WEATHER = "Aurora weather"
     const val SCENE_GLOW_CLOCK = "Glow clock"
+    const val SCENE_PHOTO_FRAME = "Photo frame"
     const val PROFILE_MAIN = "Main"
     const val PROFILE_HOME = "Home"
     const val PROFILE_WALL = "Wall"
@@ -104,6 +119,7 @@ internal object MqttContract {
     fun ambientSceneName(scene: AmbientScene): String = when (scene) {
         AmbientScene.AURORA_WEATHER -> SCENE_AURORA_WEATHER
         AmbientScene.GLOW_CLOCK -> SCENE_GLOW_CLOCK
+        AmbientScene.PHOTO_FRAME -> SCENE_PHOTO_FRAME
     }
 
     fun profileName(profile: DashboardProfile?): String = when (profile) {
@@ -183,6 +199,7 @@ internal object MqttContract {
             "ambient_scene" -> when (payload) {
                 SCENE_AURORA_WEATHER -> WallModeMqttCommand.SetAmbientScene(AmbientScene.AURORA_WEATHER)
                 SCENE_GLOW_CLOCK -> WallModeMqttCommand.SetAmbientScene(AmbientScene.GLOW_CLOCK)
+                SCENE_PHOTO_FRAME -> WallModeMqttCommand.SetAmbientScene(AmbientScene.PHOTO_FRAME)
                 else -> null
             }
             "profile" -> when (payload) {
@@ -201,6 +218,9 @@ internal object MqttContract {
                 ENGINE_CHROMIUM -> WallModeMqttCommand.SetBrowserEngine(BrowserEngine.CHROMIUM_CUSTOM_TAB)
                 else -> null
             }
+            "led" -> LightRingContract.parseSet(payload)?.let(WallModeMqttCommand::LightRing)
+            "led_alert" -> LightRingContract.parseAlert(payload)?.let(WallModeMqttCommand::LightRing)
+            "led_follow_photo" -> LightRingContract.parseFollowPhoto(payload)?.let(WallModeMqttCommand::LightRing)
             "display_mode" -> payload
                 .takeIf { it == DISPLAY_DASHBOARD || it == DISPLAY_DIM || it == DISPLAY_SCREENSAVER }
                 ?.let(WallModeMqttCommand::SetDisplayMode)
@@ -263,12 +283,50 @@ internal object MqttContract {
                 validatedTakeover(action, id, url, seconds, priority)
             } else if (action == "show" && json.opt("kind") == "card") {
                 parseActionCardTakeover(json, id, seconds, priority)
+            } else if (action == "show" && json.opt("kind") == "camera" && !json.has("url")) {
+                val chime = json.opt("chime") ?: false
+                if (chime !is Boolean) return null
+                validatedCameraTakeover(
+                    id,
+                    json.opt("entity") as? String,
+                    json.opt("stream") as? String,
+                    seconds,
+                    priority
+                )?.copy(chime = chime).takeIf { (!json.has("entity") || it?.entityId != null) && (!json.has("stream") || it?.stream != null) }
             } else if (json.has("kind")) {
                 null
             } else {
                 validatedTakeover(action, id, url, seconds, priority)
             }
         }.getOrNull()
+    }
+
+    internal fun validatedCameraTakeover(
+        id: String,
+        entityId: String?,
+        stream: String?,
+        seconds: Int?,
+        priority: Int?
+    ): WallModeMqttCommand.ShowCamera? {
+        if (!TAKEOVER_ID.matches(id) || (entityId == null && stream == null)) return null
+        // The entity becomes a path segment of an authenticated request: only plain camera ids.
+        if (entityId != null && !CAMERA_ENTITY_ID.matches(entityId)) return null
+        if (stream != null && !isRtspUrl(stream)) return null
+        val validSeconds = seconds ?: DEFAULT_TAKEOVER_SECONDS
+        val validPriority = priority ?: DEFAULT_TAKEOVER_PRIORITY
+        if (validSeconds !in MIN_TAKEOVER_SECONDS..MAX_TAKEOVER_SECONDS ||
+            validPriority !in MIN_TAKEOVER_PRIORITY..MAX_TAKEOVER_PRIORITY
+        ) {
+            return null
+        }
+        return WallModeMqttCommand.ShowCamera(id, entityId, stream, validSeconds, validPriority)
+    }
+
+    /** `rtsp://` with a host, at most [MAX_STREAM_URL_LENGTH] chars, no whitespace or control chars. */
+    internal fun isRtspUrl(value: String): Boolean {
+        if (value.length > MAX_STREAM_URL_LENGTH || value.any { it.isWhitespace() || it.isISOControl() }) return false
+        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
+        return uri.scheme == "rtsp" && !uri.host.isNullOrEmpty()
     }
 
     private fun parseAnnouncement(payload: String): WallModeMqttCommand? {
@@ -395,6 +453,8 @@ internal object MqttContract {
     const val DEFAULT_ANNOUNCEMENT_VOLUME = 80
     internal val TAKEOVER_ID = Regex("[A-Za-z0-9_-]{1,64}")
     internal val ACTION_ID = Regex("[A-Za-z0-9_-]{1,32}")
+    private val CAMERA_ENTITY_ID = Regex("camera\\.[a-z0-9_]{1,200}")
+    private const val MAX_STREAM_URL_LENGTH = 512
     private val EVENT_ID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 }
 
@@ -405,7 +465,8 @@ internal class MqttManager(
     private val appVersion: String,
     private val onCommand: (WallModeMqttCommand) -> Unit,
     private val onConnectionState: (String) -> Unit,
-    private val onStateRequested: () -> Unit
+    private val onStateRequested: () -> Unit,
+    private val lightRing: Boolean = false
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val deviceId = MqttContract.deviceId(deviceKey)
@@ -413,6 +474,7 @@ internal class MqttManager(
     private val baseTopic = "wallmode/$deviceSuffix"
     private val availabilityTopic = "$baseTopic/availability"
     private val stateTopic = "$baseTopic/state"
+    private val lightRingStateTopic = "$baseTopic/led/state"
     private val motionTopic = "$baseTopic/event/motion"
     private val actionEventTopic = "$baseTopic/${MqttContract.ACTION_EVENT_SUFFIX}"
     private val commandPrefix = "$baseTopic/command/"
@@ -510,6 +572,10 @@ internal class MqttManager(
     fun publishState(state: WallModeMqttState) {
         lastState = state
         publishStateNow(state)
+    }
+
+    fun publishLightRingState(json: String) {
+        publish(lightRingStateTopic, json, retained = true)
     }
 
     fun publishMotion() {
@@ -800,7 +866,8 @@ internal class MqttManager(
             put("entity_category", "config")
             put("options", JSONArray(listOf(
                 MqttContract.SCENE_AURORA_WEATHER,
-                MqttContract.SCENE_GLOW_CLOCK
+                MqttContract.SCENE_GLOW_CLOCK,
+                MqttContract.SCENE_PHOTO_FRAME
             )))
             put("command_topic", "${commandPrefix}ambient_scene")
         })
@@ -840,6 +907,28 @@ internal class MqttManager(
             put("event_types", JSONArray().put(MqttContract.ACTION_EVENT_TYPE))
             put("qos", QOS)
         })
+
+        if (lightRing) {
+            components.put("light_ring", component("light_ring", "light", "LED ring").apply {
+                put("icon", "mdi:led-strip-variant")
+                put("schema", "json")
+                put("command_topic", "${commandPrefix}led")
+                put("state_topic", lightRingStateTopic)
+                put("brightness", true)
+                put("supported_color_modes", JSONArray().put("rgb"))
+                put("effect", true)
+                put("effect_list", JSONArray(LightRingContract.EFFECT_LIST))
+                put("json_attributes_topic", lightRingStateTopic)
+                put("json_attributes_template", "{{ {'alert': value_json.alert} | tojson }}")
+            })
+            components.put("led_follow_photo", component("led_follow_photo", "switch", "LED follows photo").apply {
+                put("icon", "mdi:image-filter-hdr")
+                put("entity_category", "config")
+                put("state_topic", lightRingStateTopic)
+                put("value_template", "{{ 'ON' if value_json.follow_photo else 'OFF' }}")
+                put("command_topic", "${commandPrefix}led_follow_photo")
+            })
+        }
 
         val manufacturer = Build.MANUFACTURER.takeIf { it.isNotBlank() } ?: "Android"
         val model = Build.MODEL.takeIf { it.isNotBlank() } ?: "Android tablet"

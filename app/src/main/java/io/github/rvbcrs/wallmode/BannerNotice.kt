@@ -2,7 +2,10 @@ package io.github.rvbcrs.wallmode
 
 import org.json.JSONObject
 
-internal enum class BannerLevel { INFO, SUCCESS, WARNING, ERROR }
+/** [ledColor] is the 0xRRGGBB the Frameo LED ring blinks when a banner of this level appears. */
+internal enum class BannerLevel(val ledColor: Int) {
+    INFO(0x00A0FF), SUCCESS(0x00FF40), WARNING(0xFF9000), ERROR(0xFF0000)
+}
 
 internal data class BannerNotice(
     val id: String,

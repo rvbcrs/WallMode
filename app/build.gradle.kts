@@ -22,7 +22,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.rvbcrs.wallmode"
-        minSdk = 26
+        minSdk = 23
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
@@ -58,7 +58,14 @@ android {
         }
     }
 
+    lint {
+        // values-nl translates only the native screen; other strings fall back to English on purpose.
+        disable += "MissingTranslation"
+    }
+
     compileOptions {
+        // java.time, Iterable.forEach and Collection.removeIf need desugaring below API 24/26.
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -83,6 +90,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.2")
@@ -94,6 +102,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
     implementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Live RTSP camera takeovers (doorbell), hardware decoded.
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
     implementation("com.google.guava:guava:33.7.1-android")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20180813")

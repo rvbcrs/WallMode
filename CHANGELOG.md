@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The native screen draws a Home Assistant dashboard chosen by URL path, edited in Home Assistant's own dashboard editor and rebuilt within seconds of a save: clock, calendar, tile (lights, switches, scenes, sensors), heading, camera (a direct RTSP stream set in WallMode, Home Assistant HLS, or snapshots) and stack/grid cards in the dashboard's sections layout, as translucent glass over the blurred slideshow photo. The last dashboard is cached for start-up and offline use.
+- Live camera takeovers (`kind: camera`): an RTSP stream (media3, hardware decoded) or a Home Assistant camera snapshot fullscreen, for example when the doorbell rings, with a slow LED-ring pulse while it shows.
+- Notification banners have a solid level-colored edge.
+- Android 6.0 / API 23 support (core library desugaring and guarded newer APIs), verified on a Denver PFF-1082 Frameo photo frame.
+- Frameo LED ring support: an **LED ring** MQTT light with Solid, Blink, Pulse and Rainbow effects, priority-based `led_alert` commands with optional expiry, and an **LED follows photo** switch that colors the ring from the slideshow photo on screen, also while the light is on.
+- **Built-in dashboard cards only** switch that skips custom card scripts, halving Home Assistant start-up time on a Denver PFF-1082 (55 s to 27 s).
+- **Home Assistant kiosk mode** switch that hides Home Assistant's sidebar and dashboard header without a custom card.
+- WallMode can be chosen as the Android home app, so it can replace the stock launcher or the Frameo app.
+- **Native screen**: a WallMode-drawn alternative to the dashboard WebView, using a Home Assistant long-lived access token over the WebSocket and REST APIs.
+- Notification banners blink the Frameo LED ring for 3 seconds in the banner's level color.
+- **Photo frame** screensaver scene in the style of the Google Nest Hub: full-screen photos with an 800 ms crossfade, a bottom-left date, large Google Sans clock and current weather, the photo's date and place from Immich in the bottom-right corner, and sideways swipes for the next or previous photo (a tap wakes).
+- Immich slideshows also show the album's videos, like Frameo's "Play once": the poster photo fades into the video, which plays once with sound at the media volume (the quick panel's **Video sound** switch mutes only videos, not the doorbell) and holds its last frame; the slideshow moves on after the photo interval or at the video's end, whichever is later. A swipe skips it, and a camera takeover stops it.
+- Quick panel pulled down from the top edge: Android screen brightness, media volume and, on Frameo frames, the LED ring's switch, brightness, colors and **Follows photo** switch.
+- Camera takeovers accept `"chime": true` to play a built-in ding-dong doorbell sound as the camera appears.
+- **Home Assistant weather entity** setting: Aurora Weather and Photo frame can read a local `weather.*` entity (such as your own station) instead of Open-Meteo.
 - Voluntary **Support WallMode** section in Android System settings and the browser panel, using the existing OpenNova Buy Me a Coffee and GitHub Sponsors destinations, with external-link/copy controls and no paid feature gates.
 - GitHub funding configuration and a first signed Android release checklist covering signing, source/media provenance, device acceptance and public blueprint links.
 - Aurora Rail settings interface with focused Dashboard, Display, Browser, Device, and System sections.
@@ -77,6 +92,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Setting or checking the admin password no longer crashes on Android 6–7, which lack `PBKDF2WithHmacSHA256`; the hash work factor now adapts to the device so slow frames do not freeze.
+- **Save settings** and **Save & open dashboard** also store an admin password typed into the password fields.
+- The settings screen shrinks above the on-screen keyboard instead of sliding off the top, and tapping outside a text field closes the keyboard.
+- Text fields no longer crash the app on Android 6 photo-frame firmwares whose system clipboard service throws (Denver PFF-1082); paste reports an empty clipboard there instead.
 - Immich 3 shared-album photo clocks now fall back to the share-compatible timeline API when metadata search returns HTTP 403, filtering videos and trashed assets while retaining the 1,000-photo limit.
 - Connected opt-in startup Home Assistant discovery for the default HA address, while preserving chosen dashboard URLs and ignoring late results after navigation, settings changes or event takeovers.
 - Applied the native settings admin-unlock timeout with process-local, monotonic sessions scoped to the password and preference store; password changes invalidate remembered access, and kiosk exit still requires fresh authentication.

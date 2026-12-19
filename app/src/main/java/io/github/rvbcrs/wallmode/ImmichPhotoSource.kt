@@ -9,9 +9,39 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.util.Locale
+import kotlin.math.roundToLong
 
 data class ImmichShareRef(val origin: String, val key: String)
+
+/** One album photo or video: its ID and, when Immich knows them, the local day it was taken and its city (or country). */
+data class ImmichAsset(
+    val id: String,
+    val takenOn: LocalDate? = null,
+    val place: String? = null,
+    val isVideo: Boolean = false
+)
+
+/** The photos shown so far, newest last, so a swipe back can return to them. */
+internal class SlideshowHistory<T>(private val limit: Int = 100) {
+    private val items = ArrayList<T>()
+    private var position = -1
+
+    /** The photo before the current one; null at the oldest, which stays on screen. */
+    fun back(): T? = if (position > 0) items[--position] else null
+
+    /** The photo after the current one; null at the newest, when a new photo is needed. */
+    fun forward(): T? = if (position < items.lastIndex) items[++position] else null
+
+    /** Records a new photo as the current and newest one. */
+    fun add(item: T) {
+        items += item
+        if (items.size > limit) items.removeAt(0)
+        position = items.lastIndex
+    }
+}
 
 private val IMMICH_SHARE_PATH = Regex("^/share/([A-Za-z0-9_-]{40,200})/?$")
 private val IMMICH_UUID = Regex(
@@ -55,8 +85,9 @@ object ImmichPhotoSource {
     private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
     private const val MAX_IMAGE_DIMENSION = 1280
     private const val MAX_REDIRECTS = 5
+    private const val MAX_PLACE_LENGTH = 60
 
-    fun loadAssetIds(shareUrl: String): Result<List<String>> = runCatching {
+    fun loadAssets(shareUrl: String): Result<List<ImmichAsset>> = runCatching {
         val share = parseImmichShareUrl(shareUrl) ?: error("Invalid Immich share URL")
         val sharedLink = JSONObject(
             request(
@@ -73,25 +104,24 @@ object ImmichPhotoSource {
         check(IMMICH_UUID.matches(albumId)) { "Immich album ID is invalid" }
 
         try {
-            loadSearchAssetIds(share, albumId)
+            loadSearchAssets(share, albumId)
         } catch (error: ImmichHttpException) {
             // Immich 3 rejects metadata search with public share authentication.
             if (error.status != HttpURLConnection.HTTP_FORBIDDEN) throw error
-            loadTimelineAssetIds(share, albumId)
+            loadTimelineAssets(share, albumId)
         }
     }
 
-    private fun loadSearchAssetIds(share: ImmichShareRef, albumId: String): List<String> {
-        val ids = linkedSetOf<String>()
+    private fun loadSearchAssets(share: ImmichShareRef, albumId: String): List<ImmichAsset> {
+        val assets = linkedMapOf<String, ImmichAsset>()
         var page = 1
         while (true) {
             check(page <= MAX_PAGES) { "Immich pagination exceeded its limit" }
             val body = JSONObject()
                 .put("albumIds", JSONArray().put(albumId))
-                .put("type", "IMAGE")
                 .put("page", page)
                 .put("size", PAGE_SIZE)
-                .put("withExif", false)
+                .put("withExif", true)
                 .put("withPeople", false)
                 .toString()
                 .toByteArray(StandardCharsets.UTF_8)
@@ -108,22 +138,35 @@ object ImmichPhotoSource {
             ).optJSONObject("assets") ?: error("Immich response has no assets")
             val items = response.optJSONArray("items") ?: error("Immich response has no asset list")
             for (index in 0 until items.length()) {
-                val id = items.optJSONObject(index)?.optString("id").orEmpty()
+                val item = items.optJSONObject(index)
+                val id = item?.optString("id").orEmpty()
                 check(IMMICH_UUID.matches(id)) { "Immich returned an invalid asset ID" }
-                ids += id
-                if (ids.size >= MAX_ASSETS) break
+                // The slideshow shows photos and videos; audio and other files are skipped.
+                val type = item?.optString("type")?.takeIf { it.isNotEmpty() } ?: "IMAGE"
+                if (type != "IMAGE" && type != "VIDEO") continue
+                // localDateTime is the wall-clock time where the photo was taken, written as if UTC.
+                val exif = item?.optJSONObject("exifInfo")
+                assets.getOrPut(id) {
+                    ImmichAsset(
+                        id,
+                        immichDate(item?.optNullableString("localDateTime"), 0.0),
+                        immichPlace(exif?.optNullableString("city"), exif?.optNullableString("country")),
+                        isVideo = type == "VIDEO"
+                    )
+                }
+                if (assets.size >= MAX_ASSETS) break
             }
 
-            if (ids.size >= MAX_ASSETS || response.isNull("nextPage")) break
+            if (assets.size >= MAX_ASSETS || response.isNull("nextPage")) break
             val nextPage = response.optString("nextPage").toIntOrNull()
                 ?: error("Immich returned an invalid next page")
             check(nextPage > page) { "Immich pagination did not advance" }
             page = nextPage
         }
-        return ids.toList()
+        return assets.values.toList()
     }
 
-    private fun loadTimelineAssetIds(share: ImmichShareRef, albumId: String): List<String> {
+    private fun loadTimelineAssets(share: ImmichShareRef, albumId: String): List<ImmichAsset> {
         fun getJson(path: String) = request(
             share = share,
             path = path,
@@ -135,30 +178,56 @@ object ImmichPhotoSource {
 
         val buckets = JSONArray(getJson("/api/timeline/buckets?albumId=$albumId"))
         check(buckets.length() <= MAX_BUCKETS) { "Immich timeline exceeded its limit" }
-        val ids = linkedSetOf<String>()
+        val assets = linkedMapOf<String, ImmichAsset>()
         for (bucketIndex in 0 until buckets.length()) {
             val bucket = buckets.getJSONObject(bucketIndex).getString("timeBucket")
             check(IMMICH_TIME_BUCKET.matches(bucket)) { "Immich returned an invalid time bucket" }
             val response = JSONObject(getJson("/api/timeline/bucket?albumId=$albumId&timeBucket=$bucket"))
-            val assets = response.getJSONArray("id")
+            val ids = response.getJSONArray("id")
             val images = response.getJSONArray("isImage")
             val trashed = response.getJSONArray("isTrashed")
-            check(assets.length() == images.length() && assets.length() == trashed.length()) {
+            check(ids.length() == images.length() && ids.length() == trashed.length()) {
                 "Immich timeline columns have different lengths"
             }
-            for (index in 0 until assets.length()) {
+            // Metadata columns are optional: a missing or mismatched one only drops the caption.
+            fun column(name: String) = response.optJSONArray(name)?.takeIf { it.length() == ids.length() }
+            val created = column("fileCreatedAt")
+            val offsets = column("localOffsetHours")
+            val cities = column("city")
+            val countries = column("country")
+            for (index in 0 until ids.length()) {
                 val isImage = images.get(index)
                 val isTrashed = trashed.get(index)
                 check(isImage is Boolean && isTrashed is Boolean) { "Immich returned invalid asset flags" }
-                if (!isImage || isTrashed) continue
-                val id = assets.getString(index)
+                if (isTrashed) continue // a timeline asset that is not an image is a video
+                val id = ids.getString(index)
                 check(IMMICH_UUID.matches(id)) { "Immich returned an invalid asset ID" }
-                ids += id
-                if (ids.size >= MAX_ASSETS) return ids.toList()
+                // fileCreatedAt is UTC; localOffsetHours moves it to where the photo was taken.
+                assets.getOrPut(id) {
+                    ImmichAsset(
+                        id,
+                        immichDate(created?.optNullableString(index), offsets?.optDouble(index, 0.0) ?: 0.0),
+                        immichPlace(cities?.optNullableString(index), countries?.optNullableString(index)),
+                        isVideo = !isImage
+                    )
+                }
+                if (assets.size >= MAX_ASSETS) return assets.values.toList()
             }
         }
-        return ids.toList()
+        return assets.values.toList()
     }
+
+    private fun immichDate(value: String?, offsetHours: Double): LocalDate? = runCatching {
+        val hours = if (offsetHours.isFinite() && offsetHours in -14.0..14.0) offsetHours else 0.0
+        LocalDateTime.parse(value!!.removeSuffix("Z")).plusMinutes((hours * 60).roundToLong()).toLocalDate()
+    }.getOrNull()
+
+    private fun immichPlace(city: String?, country: String?): String? =
+        (city?.trim()?.takeIf { it.isNotEmpty() } ?: country?.trim()?.takeIf { it.isNotEmpty() })?.take(MAX_PLACE_LENGTH)
+
+    private fun JSONObject.optNullableString(name: String): String? = if (isNull(name)) null else optString(name)
+
+    private fun JSONArray.optNullableString(index: Int): String? = if (isNull(index)) null else optString(index)
 
     fun loadThumbnail(shareUrl: String, assetId: String): Result<Bitmap> = runCatching {
         val share = parseImmichShareUrl(shareUrl) ?: error("Invalid Immich share URL")
@@ -183,6 +252,16 @@ object ImmichPhotoSource {
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
         ) ?: error("Immich thumbnail could not be decoded")
+    }
+
+    /**
+     * Where MediaPlayer streams video [assetId] from, with the header that opens it. Immich serves its
+     * H.264 transcode when it made one, else the original. The key goes in a header, never the logged URL.
+     */
+    fun videoSource(shareUrl: String, assetId: String): Result<Pair<String, Map<String, String>>> = runCatching {
+        val share = parseImmichShareUrl(shareUrl) ?: error("Invalid Immich share URL")
+        require(IMMICH_UUID.matches(assetId)) { "Invalid Immich asset ID" }
+        "${share.origin}/api/assets/$assetId/video/playback" to mapOf(SHARE_HEADER to share.key)
     }
 
     private fun request(
@@ -231,7 +310,7 @@ object ImmichPhotoSource {
                 check(connection.contentType?.substringBefore(';')?.trim()
                     ?.startsWith(expectedContentType, ignoreCase = true) == true
                 ) { "Immich returned unexpected content" }
-                val contentLength = connection.contentLengthLong
+                val contentLength = (connection.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L)
                 check(contentLength < 0 || contentLength <= maxBytes.toLong()) { "Immich response is too large" }
                 return connection.inputStream.use { input ->
                     val output = ByteArrayOutputStream(

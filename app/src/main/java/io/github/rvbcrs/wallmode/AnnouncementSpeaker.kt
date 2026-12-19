@@ -2,6 +2,7 @@ package io.github.rvbcrs.wallmode
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 
@@ -71,7 +72,13 @@ internal class AnnouncementSpeaker(context: Context) {
             engine.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            AudioAttributes.USAGE_ASSISTANT
+                        } else {
+                            AudioAttributes.USAGE_MEDIA
+                        }
+                    )
                     .build()
             )
             speakPending(engine)

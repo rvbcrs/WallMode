@@ -42,7 +42,7 @@ internal object AmbientImageLoader {
                 check(connection.contentType?.substringBefore(';')?.trim()
                     ?.startsWith("image/", ignoreCase = true) == true
                 ) { "URL did not return an image" }
-                val contentLength = connection.contentLengthLong
+                val contentLength = (connection.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L)
                 check(contentLength < 0 || contentLength <= MAX_BYTES.toLong()) {
                     "Image exceeds 8 MiB"
                 }

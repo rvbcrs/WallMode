@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Native agenda & lights screen; other texts fall back to English. -->
+    <string name="native_loading">Laden…</string>
+    <string name="native_connecting">Verbinden met Home Assistant…</string>
+    <string name="native_auth_failed">Home Assistant-token ontbreekt of is ongeldig. Stel hem in bij de WallMode-instellingen.</string>
+    <string name="native_disconnected">Geen verbinding met Home Assistant</string>
+    <string name="native_calendar_unavailable">Agenda niet bereikbaar</string>
+    <string name="native_no_events">Geen afspraken</string>
+    <string name="native_all_day">Hele dag</string>
+    <string name="native_light_on">Aan</string>
+    <string name="native_light_off">Uit</string>
+    <string name="native_unavailable">Niet beschikbaar</string>
+    <string name="greeting_morning">Goedemorgen</string>
+    <string name="greeting_afternoon">Goedemiddag</string>
+    <string name="greeting_evening">Goedenavond</string>
+    <string name="greeting_night">Goedenacht</string>
+    <string name="camera_live">LIVE</string>
+    <string name="camera_connecting">Verbinden met camera…</string>
+    <string name="camera_unavailable">Camera niet bereikbaar</string>
+    <string name="quick_screen">Scherm</string>
+    <string name="quick_led">Ledrand</string>
+    <string name="quick_follow_photo">Volgt foto</string>
+    <string name="quick_sound">Geluid</string>
+    <string name="quick_video_sound">Videogeluid</string>
+    <string name="quick_brightness_permission">Sta WallMode toe systeeminstellingen te wijzigen om de helderheid aan te passen</string>
+    <string name="native_dashboard_not_set">Kies in de WallMode-instellingen een Home Assistant-dashboard voor dit scherm.</string>
+    <string name="native_dashboard_not_found">Home Assistant-dashboard \u201c%1$s\u201d is niet gevonden.</string>
+    <string name="native_dashboard_unsupported">Dashboard \u201c%1$s\u201d heeft geen views die WallMode kan tekenen (automatische dashboards worden niet ondersteund).</string>
+    <string name="native_card_unsupported">Kaart \u201c%1$s\u201d wordt niet ondersteund</string>
+</resources>

@@ -19,7 +19,9 @@ import android.hardware.SensorManager
 import android.hardware.camera2.CaptureRequest
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -63,16 +65,22 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import com.google.common.util.concurrent.SettableFuture
 import io.github.rvbcrs.wallmode.databinding.ActivityMainBinding
+import kotlin.math.abs
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -82,7 +90,6 @@ import java.nio.ByteBuffer
 import java.util.Calendar
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
@@ -90,6 +97,7 @@ private data class ActiveEventTakeover(
     val id: String,
     val url: String?,
     val actionCard: WallModeMqttCommand.ShowActionCard?,
+    val camera: WallModeMqttCommand.ShowCamera?,
     val priority: Int,
     val returnUrl: String,
     val returnDisplayMode: String,
@@ -129,6 +137,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var activeDashboardProfile: DashboardProfile? = null
     private var localControlServer: LocalControlServer? = null
     private var mqttManager: MqttManager? = null
+    private var lightRing: LightRing? = null
+    private lateinit var quickPanel: QuickPanelView
+    /** Where a touch began on the top edge (raw Y), or NaN: a swipe down from there opens the quick panel. */
+    private var quickPanelSwipeStartY = Float.NaN
+    private var consumeQuickPanelGesture = false
+    @Volatile private var builtInCardsOnlyOrigin: String? = null
+    private var pendingLightRingPermissionRequest = false
     private var localControlServerPort = -1
     private var pendingPresenceWakePermissionRequest = false
     private var presenceWakePermissionAttempted = false
@@ -144,12 +159,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var networkCallbackRegistered = false
     private var watchdogFailureCount = 0
     private var isAmbientDimmed = false
+    private var activityResumed = false
     private var updateCheckInProgress = false
     private var autoDiscoveryAttempted = false
     private var lastPresenceAnalysisAtMillis = 0L
     private var lastPresenceWakeAtMillis: Long? = null
     private var presenceWakeRequested = false
     private var consumeAmbientWakeGesture = false
+    /** Swipes for the running Immich slideshow (+1 next, -1 previous); null when none runs. */
+    private var slideshowSkips: Channel<Int>? = null
+    private var slideshowSwipeStartX = Float.NaN
+    private var slideshowSwipeStartY = Float.NaN
     private var ambientBackgroundRequest = 0
     private var ambientTransitionGeneration = 0
     private val mainFrameLoadState = MainFrameLoadState()
@@ -175,6 +195,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     prefs.recordLastLoadStatus("Startup camera permission denied")
                 }
             }
+
+            pendingLightRingPermissionRequest = false
 
             if (pendingPresenceWakePermissionRequest) {
                 pendingPresenceWakePermissionRequest = false
@@ -255,6 +277,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ClipboardGuard.installIfBroken(this)
         presenceWakePermissionAttempted = savedInstanceState?.getBoolean(STATE_PRESENCE_PERMISSION_ATTEMPTED) ?: false
         prefs = KioskPreferences(this)
         announcementSpeaker = AnnouncementSpeaker(this)
@@ -265,6 +288,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             mqttManager?.publishActionResponse(noticeId, actionId) == true
         }
         restoreEventTakeover(savedInstanceState)
+        lightRing = LightRing.obtain(this)?.also { ring ->
+            ring.onStateChanged = { json ->
+                mainHandler.post {
+                    mqttManager?.publishLightRingState(json)
+                    quickPanel.showRing(json)
+                }
+            }
+            binding.ambientScreensaver.onPhotoColor = ring::setPhotoColor
+        }
+        binding.ambientScreensaver.videoSound = prefs.slideshowVideoSound
+        quickPanel = QuickPanelView(this, lightRing, prefs) { binding.ambientScreensaver.videoSound = it }
+        binding.root.addView(quickPanel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        binding.ambientScreensaver.onBackdrop = binding.nativeDashboard::setBackdrop
+        binding.nativeDashboard.onCameraTap = { entityId, stream ->
+            // The card's HLS stream when it has one, else the same camera by snapshots.
+            showCameraTakeover(
+                WallModeMqttCommand.ShowCamera(DASHBOARD_CAMERA_ID, entityId.takeIf { stream == null }, stream,
+                    DASHBOARD_CAMERA_SECONDS, MqttContract.DEFAULT_TAKEOVER_PRIORITY)
+            )
+        }
+        binding.nativeDashboard.onConfigLoaded = prefs::setNativeDashboardCache
 
         WebView.setWebContentsDebuggingEnabled(false)
 
@@ -287,6 +331,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        updateDashboardCamera()
         prefs.applyThemeMode()
         applyWindowSettings()
         resetAmbientTimer()
@@ -294,6 +340,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         refreshLocalControlServer()
         refreshMqttManager()
         maybeAutoDiscoverAndConnect()
+        maybeRequestLightRingPermission()
+    }
+
+    /**
+     * Frameo LED rings need the vendor light file kept in sync (see [LightRing]); on these
+     * Android 6 frames that file lives on shared storage, which needs the legacy permission.
+     */
+    private fun maybeRequestLightRingPermission() {
+        if (lightRing == null || Build.VERSION.SDK_INT > Build.VERSION_CODES.N_MR1) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        if (pendingLightRingPermissionRequest || pendingStartupCameraPermissionRequest ||
+            pendingPresenceWakePermissionRequest || pendingWebPermissionRequest != null
+        ) {
+            return
+        }
+        pendingLightRingPermissionRequest = true
+        permissionLauncher.launch(
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        )
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -306,6 +375,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             takeover.actionCard?.let { card ->
                 outState.putString(STATE_TAKEOVER_CARD, actionCardPayload(card))
             }
+            takeover.camera?.let { camera ->
+                outState.putString(STATE_TAKEOVER_CAMERA, camera.entityId)
+                outState.putString(STATE_TAKEOVER_STREAM, camera.stream)
+            }
             outState.putInt(STATE_TAKEOVER_PRIORITY, takeover.priority)
             outState.putString(STATE_TAKEOVER_RETURN_URL, takeover.returnUrl)
             outState.putString(STATE_TAKEOVER_RETURN_MODE, takeover.returnDisplayMode)
@@ -317,6 +390,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+        activityResumed = false
+        updateDashboardCamera()
         ambientDimRunnable?.let(mainHandler::removeCallbacks)
         ambientDimRunnable = null
         if (pendingStartupCameraPermissionRequest && autoDiscoveryJob?.isActive == true) {
@@ -349,6 +424,34 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             return handled
         }
+        if (ev != null && quickPanel.isOpen) {
+            // The panel takes every touch; using it counts as activity, but never wakes the slideshow beneath.
+            if (!isAmbientDimmed) resetAmbientTimer()
+            return super.dispatchTouchEvent(ev)
+        }
+        if (ev != null && handleQuickPanelSwipe(ev)) return true
+        val skips = slideshowSkips
+        if (ev != null && isAmbientDimmed && skips != null &&
+            binding.ambientScreensaver.visibility == View.VISIBLE
+        ) {
+            // On the photo slideshow a sideways swipe changes photo, like the Nest Hub; only a tap wakes.
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    slideshowSwipeStartX = ev.rawX
+                    slideshowSwipeStartY = ev.rawY
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = ev.rawX - slideshowSwipeStartX
+                    val dy = ev.rawY - slideshowSwipeStartY
+                    if (abs(dx) >= SLIDESHOW_SWIPE_DP * resources.displayMetrics.density && abs(dx) > abs(dy) * 1.5f) {
+                        skips.trySend(if (dx < 0) 1 else -1)
+                    } else {
+                        resetAmbientTimer()
+                    }
+                }
+            }
+            return true
+        }
         if (ev != null && ev.actionMasked == MotionEvent.ACTION_DOWN && isAmbientDimmed) {
             consumeAmbientWakeGesture = true
             resetAmbientTimer()
@@ -376,11 +479,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         stopLocalControlServer()
         mqttManager?.stop()
         mqttManager = null
+        lightRing?.onStateChanged = null
         presenceWakeRequested = false
         stopPresenceWakePipeline()
         sensorManager.unregisterListener(this)
         mainHandler.removeCallbacksAndMessages(null)
         scope.cancel()
+        binding.nativeDashboard.stop()
+        binding.cameraTakeover.stop()
         destroyWebView()
         presenceWakeExecutor?.shutdown()
         presenceWakeExecutor = null
@@ -511,12 +617,57 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.recordLastUrl(url)
         }
         prefs.recordLastEngine(settings.browserEngine)
+        if (rememberAsDashboard && settings.nativeDashboard) {
+            showNativeDashboard(settings)
+            return
+        }
+        hideNativeDashboard()
         beginMainFrameLoad(url)
 
         binding.webView.stopLoading()
         applyWebEngineProfile(settings)
         binding.webView.loadUrl(url)
         publishMqttState()
+    }
+
+    private fun showNativeDashboard(settings: KioskSettings) {
+        cancelMainFrameLoadTimeout()
+        binding.webView.stopLoading()
+        binding.webView.loadUrl("about:blank")
+        binding.webView.visibility = View.GONE
+        binding.dashboardFallback.visibility = View.GONE
+        binding.recoveryOverlay.visibility = View.GONE
+        binding.nativeDashboard.visibility = View.VISIBLE
+        binding.nativeDashboard.start(
+            NativeDashboardConfig(
+                baseUrl = settings.homeAssistantUrl,
+                token = prefs.homeAssistantToken(),
+                dashboardPath = settings.nativeDashboardPath,
+                cachedConfig = prefs.nativeDashboardCache(settings.nativeDashboardPath),
+                cameraStream = prefs.nativeCameraStream(),
+                agendaFollowsCard = settings.nativeAgendaFollowsCard,
+            )
+        )
+        updateDashboardCamera()
+        prefs.recordLastLoadStatus("native")
+        publishMqttState()
+    }
+
+    /**
+     * The frame decodes one live video at a time in practice: the dashboard camera plays only while the
+     * dashboard has the screen to itself, so not under the slideshow or a camera takeover.
+     */
+    private fun updateDashboardCamera() {
+        binding.nativeDashboard.setCameraActive(
+            activityResumed && !isAmbientDimmed && binding.cameraTakeover.visibility != View.VISIBLE
+        )
+    }
+
+    private fun hideNativeDashboard() {
+        if (binding.nativeDashboard.visibility != View.VISIBLE) return
+        binding.nativeDashboard.stop()
+        binding.nativeDashboard.visibility = View.GONE
+        binding.webView.visibility = View.VISIBLE
     }
 
     private fun maybeAutoDiscoverAndConnect() {
@@ -578,7 +729,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             settings.setSupportMultipleWindows(false)
             settings.allowFileAccess = false
             settings.allowContentAccess = false
-            settings.safeBrowsingEnabled = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                settings.safeBrowsingEnabled = true
+            }
             settings.mediaPlaybackRequiresUserGesture = false
 
             CookieManager.getInstance().setAcceptCookie(true)
@@ -607,6 +760,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
 
             webViewClient = object : WebViewClient() {
+                // Runs on a WebView background thread.
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    val origin = builtInCardsOnlyOrigin ?: return null
+                    if (request.isForMainFrame || !DashboardResourceFilter.shouldSkip(request.url.toString(), origin)) return null
+                    return WebResourceResponse("text/javascript", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                }
+
                 override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                     if (url.isNullOrBlank()) return
                     if (mainFrameLoadState.isLoading && mainFrameLoadState.isCurrentUrl(url)) {
@@ -624,6 +784,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!mainFrameLoadState.isVisible || !mainFrameLoadState.isCurrentUrl(url)) return
+                    if (activeEventTakeover == null && prefs.load().homeAssistantKioskMode) {
+                        view.evaluateJavascript(HomeAssistantKiosk.SCRIPT, null)
+                    }
                     if (activeEventTakeover == null && !url.isNullOrBlank()) {
                         loadedDashboardUrl = url
                         prefs.recordLastUrl(url)
@@ -707,6 +870,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun applyWebEngineProfile(settings: KioskSettings) {
+        builtInCardsOnlyOrigin = settings.homeAssistantUrl.takeIf { settings.builtInCardsOnly }
         val webSettings = binding.webView.settings
         if (defaultWebViewUserAgent.isNullOrBlank()) {
             defaultWebViewUserAgent = webSettings.userAgentString
@@ -1045,13 +1209,49 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         mainHandler.postDelayed(ambientDimRunnable!!, settings.ambientDimAfterSeconds * 1_000L)
     }
 
+    /**
+     * Tracks a swipe down from the top edge and opens the quick panel once it is long enough; the screen
+     * beneath gets a cancel. Returns true while the gesture belongs to the panel.
+     */
+    private fun handleQuickPanelSwipe(ev: MotionEvent): Boolean {
+        val density = resources.displayMetrics.density
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                consumeQuickPanelGesture = false
+                quickPanelSwipeStartY = if (ev.rawY <= QUICK_PANEL_EDGE_DP * density) ev.rawY else Float.NaN
+            }
+            MotionEvent.ACTION_MOVE -> if (!quickPanelSwipeStartY.isNaN() &&
+                ev.rawY - quickPanelSwipeStartY >= QUICK_PANEL_OPEN_DP * density
+            ) {
+                quickPanelSwipeStartY = Float.NaN
+                consumeQuickPanelGesture = true
+                consumeAmbientWakeGesture = false
+                val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
+                quickPanel.open()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                quickPanelSwipeStartY = Float.NaN
+                if (consumeQuickPanelGesture) {
+                    consumeQuickPanelGesture = false
+                    return true
+                }
+            }
+        }
+        return consumeQuickPanelGesture
+    }
+
     private fun enterAmbientMode(settings: KioskSettings, showScreensaver: Boolean) {
+        quickPanel.close()
         val transition = ++ambientTransitionGeneration
         binding.ambientScreensaver.animate().cancel()
         applyAmbientBrightness(settings)
         presenceMotionDetector.reset()
         lastPresenceAnalysisAtMillis = 0L
         isAmbientDimmed = true
+        updateDashboardCamera()
         if (showScreensaver) {
             binding.ambientScreensaver.scene = settings.ambientScene
             binding.ambientScreensaver.photoClockMode =
@@ -1078,11 +1278,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     .start()
             }
             binding.adminTapZone.bringToFront()
-            if (settings.ambientScene == AmbientScene.AURORA_WEATHER &&
-                settings.ambientBackgroundMode != AmbientBackgroundMode.IMMICH_ALBUM
-            ) {
-                startScreensaverWeather(settings.ambientWeatherLocation)
-            }
+            if (wantsScreensaverWeather(settings)) startScreensaverWeather(settings)
             mainHandler.postDelayed({
                 if (isAmbientDimmed) applyAmbientBrightness()
             }, 600L)
@@ -1095,10 +1291,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun leaveAmbientMode() {
         val wasAmbient = isAmbientDimmed
+        lightRing?.setPhotoColor(null)
         screensaverWeatherJob?.cancel()
         screensaverWeatherJob = null
         cancelAmbientBackgroundLoading()
         isAmbientDimmed = false
+        updateDashboardCamera()
         val screensaver = binding.ambientScreensaver
         val transition = ++ambientTransitionGeneration
         screensaver.animate().cancel()
@@ -1170,29 +1368,45 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun startImmichSlideshow(settings: KioskSettings) {
         binding.ambientScreensaver.useBuiltInBackground()
         val request = ++ambientBackgroundRequest
+        val skips = Channel<Int>(Channel.CONFLATED).also { slideshowSkips = it }
         ambientBackgroundJob = scope.launch {
-            var previousAsset: String? = null
+            val history = SlideshowHistory<ImmichAsset>()
+            var queue = emptyList<ImmichAsset>().iterator()
+            var lastShown: ImmichAsset? = null
+            var step = 1 // +1 next photo, -1 previous (a swipe), from history before the album
+            var consecutiveFailures = 0
             var pendingBitmap: Bitmap? = null
             try {
                 while (isActive && request == ambientBackgroundRequest && isAmbientDimmed) {
-                    val assets = withContext(Dispatchers.IO) {
-                        ImmichPhotoSource.loadAssetIds(settings.ambientImmichShareUrl)
-                    }.getOrNull()
-                    if (assets.isNullOrEmpty()) {
-                        Log.w(TAG, "Immich album is temporarily unavailable or empty")
-                        delay(IMMICH_RETRY_DELAY_MS)
-                        continue
+                    var videoEnd: CompletableDeferred<Unit>? = null
+                    var asset = if (step < 0) history.back() else history.forward()
+                    val isNew = asset == null && step > 0
+                    if (isNew) {
+                        if (!queue.hasNext()) {
+                            val assets = withContext(Dispatchers.IO) {
+                                ImmichPhotoSource.loadAssets(settings.ambientImmichShareUrl)
+                            }.getOrNull()
+                            if (assets.isNullOrEmpty()) {
+                                Log.w(TAG, "Immich album is temporarily unavailable or empty")
+                                delay(IMMICH_RETRY_DELAY_MS)
+                                continue
+                            }
+                            queue = shuffledWithoutImmediateRepeat(assets, lastShown).iterator()
+                        }
+                        asset = queue.next()
                     }
-                    var consecutiveFailures = 0
-                    for (assetId in shuffledWithoutImmediateRepeat(assets, previousAsset)) {
-                        if (!isActive || request != ambientBackgroundRequest || !isAmbientDimmed) break
+                    if (asset != null) {
                         val loaded = withContext(Dispatchers.IO) {
-                            ImmichPhotoSource.loadThumbnail(settings.ambientImmichShareUrl, assetId)
+                            ImmichPhotoSource.loadThumbnail(settings.ambientImmichShareUrl, asset.id)
                         }.getOrNull()
                         if (loaded == null) {
                             consecutiveFailures++
                             delay(IMMICH_THUMBNAIL_RETRY_DELAY_MS * consecutiveFailures)
-                            if (consecutiveFailures >= 3) break
+                            if (consecutiveFailures >= 3) {
+                                consecutiveFailures = 0
+                                queue = emptyList<ImmichAsset>().iterator() // reload the album
+                            }
+                            step = 1
                             continue
                         }
                         consecutiveFailures = 0
@@ -1201,11 +1415,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             binding.ambientScreensaver.visibility != View.VISIBLE
                         ) break
 
-                        binding.ambientScreensaver.showCustomImage(loaded)
+                        binding.ambientScreensaver.showCustomImage(
+                            loaded,
+                            caption = photoCaption(asset.takenOn, asset.place)
+                        )
                         pendingBitmap = null
-                        previousAsset = assetId
-                        delay(settings.ambientPhotoIntervalSeconds * 1_000L)
+                        lastShown = asset
+                        if (isNew) history.add(asset)
+                        // A video plays over its poster photo, but never under a camera that needs the decoder.
+                        val video = if (asset.isVideo && binding.cameraTakeover.visibility != View.VISIBLE) {
+                            ImmichPhotoSource.videoSource(settings.ambientImmichShareUrl, asset.id).getOrNull()
+                        } else {
+                            null
+                        }
+                        videoEnd = video?.let { (url, headers) ->
+                            CompletableDeferred<Unit>().also { ended ->
+                                binding.ambientScreensaver.playSlideshowVideo(url, headers) { ended.complete(Unit) }
+                            }
+                        }
                     }
+                    // A swipe cuts the wait short; otherwise the next photo comes after the interval or,
+                    // like Frameo's "Play once", when a longer video has played to its end.
+                    step = withTimeoutOrNull(settings.ambientPhotoIntervalSeconds * 1_000L) { skips.receive() }
+                        ?: videoEnd?.let { ended ->
+                            // ponytail: fixed cap for a stream that stalls without an error; use Immich's duration if real videos run longer.
+                            withTimeoutOrNull(SLIDESHOW_VIDEO_MAX_MS) {
+                                select<Int> {
+                                    skips.onReceive { it }
+                                    ended.onAwait { 1 }
+                                }
+                            }
+                        }
+                        ?: 1
                 }
             } finally {
                 pendingBitmap?.takeIf { !it.isRecycled }?.recycle()
@@ -1213,10 +1454,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun shuffledWithoutImmediateRepeat(
-        assets: List<String>,
-        previous: String?
-    ): List<String> {
+    private fun <T> shuffledWithoutImmediateRepeat(
+        assets: List<T>,
+        previous: T?
+    ): List<T> {
         val shuffled = assets.shuffled().toMutableList()
         if (shuffled.size > 1 && shuffled.firstOrNull() == previous) {
             val replacement = shuffled.indexOfFirst { it != previous }
@@ -1231,29 +1472,44 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun cancelAmbientBackgroundLoading() {
+        slideshowSkips = null
         ambientBackgroundRequest++
         ambientBackgroundJob?.cancel()
         ambientBackgroundJob = null
     }
 
-    private fun startScreensaverWeather(rawLocation: String) {
+    /** Clock + weather draws weather unless it shows Immich photos; the Photo frame draws it beside the clock. */
+    private fun wantsScreensaverWeather(settings: KioskSettings): Boolean =
+        settings.ambientScene == AmbientScene.PHOTO_FRAME ||
+            settings.ambientScene == AmbientScene.AURORA_WEATHER &&
+            settings.ambientBackgroundMode != AmbientBackgroundMode.IMMICH_ALBUM
+
+    /** Weather from the Home Assistant weather entity when one is set and HA is configured, else Open-Meteo. */
+    private fun startScreensaverWeather(settings: KioskSettings) {
         screensaverWeatherJob?.cancel()
-        val location = rawLocation.trim()
-        if (location.isBlank()) {
+        val entity = settings.ambientWeatherEntity.trim()
+        val homeAssistant = HomeAssistantClient(settings.homeAssistantUrl, prefs.homeAssistantToken())
+        val useHomeAssistant = entity.isNotEmpty() && homeAssistant.isConfigured
+        val location = settings.ambientWeatherLocation.trim()
+        if (!useHomeAssistant && location.isBlank()) {
             binding.ambientScreensaver.showWeatherError(locationMissing = true)
             return
         }
 
-        binding.ambientScreensaver.showWeatherLoading(location)
+        binding.ambientScreensaver.showWeatherLoading(if (useHomeAssistant) entity else location)
         screensaverWeatherJob = scope.launch {
             while (isActive && isAmbientDimmed) {
                 val result = withContext(Dispatchers.IO) {
-                    runCatching { AmbientWeatherClient.fetch(location) }
+                    runCatching {
+                        if (useHomeAssistant) AmbientWeatherClient.fetchHomeAssistant(homeAssistant, entity)
+                        else AmbientWeatherClient.fetch(location)
+                    }
                 }
                 if (!isAmbientDimmed) break
                 result.onSuccess(binding.ambientScreensaver::showWeather)
                     .onFailure { binding.ambientScreensaver.showWeatherError(locationMissing = false) }
-                delay(SCREENSAVER_WEATHER_REFRESH_MS)
+                // A local station is cheap to ask and changes by the minute; Open-Meteo updates slowly.
+                delay(if (useHomeAssistant) HA_WEATHER_REFRESH_MS else SCREENSAVER_WEATHER_REFRESH_MS)
             }
         }
     }
@@ -1502,6 +1758,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     val mqttPassword = if (section == "device") params["mqttPassword"].orEmpty() else ""
                     val clearPassword = section == "device" && params["clearMqttPassword"] == "on"
+                    val haToken = if (section == "dashboard") params["haAccessToken"].orEmpty().trim() else ""
+                    val clearHaToken = section == "dashboard" && params["clearHaAccessToken"] == "on"
+                    if (haToken.isNotEmpty() && clearHaToken) {
+                        throw LocalControlSettingsException("Choose either a new access token or Remove the saved token")
+                    }
+                    val cameraStream = if (section == "dashboard") params["cameraStream"].orEmpty().trim() else ""
+                    val clearCameraStream = section == "dashboard" && params["clearCameraStream"] == "on"
+                    if (cameraStream.isNotEmpty() && clearCameraStream) {
+                        throw LocalControlSettingsException("Choose either a new camera stream or Remove the saved stream")
+                    }
+                    if (cameraStream.isNotEmpty() && !KioskPreferences.isValidCameraStream(cameraStream)) {
+                        throw LocalControlSettingsException("Enter an rtsp:// or rtsps:// camera address")
+                    }
                     if (mqttPassword.isNotEmpty() && clearPassword) {
                         throw LocalControlSettingsException("Choose either a new MQTT password or Clear password")
                     }
@@ -1528,6 +1797,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     if (clearPassword) prefs.clearMqttPassword()
                     if (mqttPassword.isNotEmpty()) prefs.setMqttPassword(mqttPassword)
+                    if (clearHaToken) prefs.clearHomeAssistantToken()
+                    if (haToken.isNotEmpty()) prefs.setHomeAssistantToken(haToken)
+                    if (clearCameraStream) prefs.clearNativeCameraStream()
+                    if (cameraStream.isNotEmpty()) prefs.setNativeCameraStream(cameraStream)
 
                     val saved = prefs.load()
                     activeSettings = saved
@@ -1663,7 +1936,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 appVersion = currentVersionName(),
                 onCommand = { command -> mainHandler.post { handleMqttCommand(command) } },
                 onConnectionState = prefs::recordMqttState,
-                onStateRequested = { mainHandler.post { publishMqttState() } }
+                onStateRequested = {
+                    mainHandler.post {
+                        publishMqttState()
+                        lightRing?.requestState()
+                    }
+                },
+                lightRing = lightRing != null
             )
         }.getOrElse {
             prefs.recordMqttState("configuration error")
@@ -1695,13 +1974,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             is WallModeMqttCommand.ShowTakeover -> showEventTakeover(command)
             is WallModeMqttCommand.ShowActionCard -> showActionCard(command)
-            is WallModeMqttCommand.ShowBanner -> bannerOverlay.show(command.notice, prefs.load().adminButtonCorner)
+            is WallModeMqttCommand.ShowCamera -> showCameraTakeover(command)
+            is WallModeMqttCommand.ShowBanner -> {
+                bannerOverlay.show(command.notice, prefs.load().adminButtonCorner)
+                // Short attention blink; priority 0 so Home Assistant LED alerts keep precedence.
+                lightRing?.handle(
+                    LightRingCommand.ShowAlert(
+                        id = "banner",
+                        layer = LightLayer(command.notice.level.ledColor, 255, LightEffect.BLINK),
+                        priority = 0,
+                        seconds = BANNER_LED_BLINK_SECONDS
+                    )
+                )
+            }
             is WallModeMqttCommand.ClearBanner -> bannerOverlay.dismiss(command.id)
             is WallModeMqttCommand.Announce -> {
                 announcementSpeaker.announce(command.text, command.volume)
             }
             WallModeMqttCommand.StopAnnouncement -> announcementSpeaker.stop()
             is WallModeMqttCommand.ClearTakeover -> dismissEventTakeover(command.id)
+            is WallModeMqttCommand.LightRing -> lightRing?.handle(command.command)
             is WallModeMqttCommand.SetAmbientBrightness -> {
                 val updated = prefs.load().copy(ambientBrightnessPercent = command.percent)
                 prefs.save(updated)
@@ -1721,9 +2013,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 screensaverWeatherJob = null
                 if (isAmbientDimmed &&
                     binding.ambientScreensaver.visibility == View.VISIBLE &&
-                    command.scene == AmbientScene.AURORA_WEATHER
+                    wantsScreensaverWeather(updated)
                 ) {
-                    startScreensaverWeather(updated.ambientWeatherLocation)
+                    startScreensaverWeather(updated)
                 }
                 publishMqttState()
             }
@@ -1810,7 +2102,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 dashboardProblem = dashboardProblem,
                 currentPage = binding.webView.url ?: loadedDashboardUrl,
                 health = health,
-                webViewVersion = WebView.getCurrentWebViewPackage()?.versionName ?: "unknown",
+                webViewVersion = webViewVersionName(),
                 appVersion = currentVersionName(),
                 ambientBrightness = settings.ambientBrightnessPercent,
                 ambientTimeout = settings.ambientDimAfterSeconds,
@@ -1845,6 +2137,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             loadDashboard()
         } else if (takeover.actionCard != null) {
             showActionCardUi(takeover.actionCard)
+        } else if (takeover.camera != null) {
+            showCameraUi(takeover.camera)
         } else {
             loadWebUrl(takeover.url ?: return, prefs.load(), rememberAsDashboard = false)
         }
@@ -1858,37 +2152,42 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun showEventTakeover(command: WallModeMqttCommand.ShowTakeover) {
-        val current = activeEventTakeover
-        if (current != null && current.id != command.id && command.priority < current.priority) return
-
-        val returnUrl = current?.returnUrl
-            ?: binding.webView.url?.takeIf(KioskPreferences::isHttpOrHttpsUrl)
-            ?: loadedDashboardUrl.takeIf(KioskPreferences::isHttpOrHttpsUrl)
-            ?: prefs.buildDashboardUrl(prefs.load())
-        val returnMode = current?.returnDisplayMode ?: currentDisplayMode()
-        activeEventTakeover = ActiveEventTakeover(
-            id = command.id,
-            url = command.url,
-            actionCard = null,
-            priority = if (current?.id == command.id) maxOf(current.priority, command.priority) else command.priority,
-            returnUrl = returnUrl,
-            returnDisplayMode = returnMode,
-            expiresAtElapsedRealtime = SystemClock.elapsedRealtime() + command.seconds * 1_000L,
-            webContentReplaced = true
-        )
-        eventTakeoverTimeout?.let(mainHandler::removeCallbacks)
-        ambientDimRunnable?.let(mainHandler::removeCallbacks)
-        ambientDimRunnable = null
-        leaveAmbientMode()
-        hideActionCardUi()
+        if (!replaceTakeover(command.id, command.priority, command.seconds, url = command.url)) return
         loadWebUrl(command.url, prefs.load(), rememberAsDashboard = false)
         scheduleEventTakeoverTimeout(activeEventTakeover!!)
         publishMqttState()
     }
 
     private fun showActionCard(command: WallModeMqttCommand.ShowActionCard) {
+        if (!replaceTakeover(command.id, command.priority, command.seconds, actionCard = command)) return
+        showActionCardUi(command)
+        scheduleEventTakeoverTimeout(activeEventTakeover!!)
+        publishMqttState()
+    }
+
+    private fun showCameraTakeover(command: WallModeMqttCommand.ShowCamera) {
+        if (!replaceTakeover(command.id, command.priority, command.seconds, camera = command)) return
+        if (command.chime) playDoorbellChime(this)
+        showCameraUi(command)
+        scheduleEventTakeoverTimeout(activeEventTakeover!!)
+        publishMqttState()
+    }
+
+    /**
+     * Makes this the active takeover unless a different, higher-priority one is showing. Keeps the
+     * first takeover's return point, so a chain of events still restores the original page and mode.
+     * Exactly one of [url], [actionCard] or [camera] is set; only a URL replaces the web content.
+     */
+    private fun replaceTakeover(
+        id: String,
+        priority: Int,
+        seconds: Int,
+        url: String? = null,
+        actionCard: WallModeMqttCommand.ShowActionCard? = null,
+        camera: WallModeMqttCommand.ShowCamera? = null
+    ): Boolean {
         val current = activeEventTakeover
-        if (current != null && current.id != command.id && command.priority < current.priority) return
+        if (current != null && current.id != id && priority < current.priority) return false
 
         val returnUrl = current?.returnUrl
             ?: binding.webView.url?.takeIf(KioskPreferences::isHttpOrHttpsUrl)
@@ -1896,22 +2195,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ?: prefs.buildDashboardUrl(prefs.load())
         val returnMode = current?.returnDisplayMode ?: currentDisplayMode()
         activeEventTakeover = ActiveEventTakeover(
-            id = command.id,
-            url = null,
-            actionCard = command,
-            priority = if (current?.id == command.id) maxOf(current.priority, command.priority) else command.priority,
+            id = id,
+            url = url,
+            actionCard = actionCard,
+            camera = camera,
+            priority = if (current?.id == id) maxOf(current.priority, priority) else priority,
             returnUrl = returnUrl,
             returnDisplayMode = returnMode,
-            expiresAtElapsedRealtime = SystemClock.elapsedRealtime() + command.seconds * 1_000L,
-            webContentReplaced = current?.webContentReplaced == true
+            expiresAtElapsedRealtime = SystemClock.elapsedRealtime() + seconds * 1_000L,
+            webContentReplaced = url != null || current?.webContentReplaced == true
         )
         eventTakeoverTimeout?.let(mainHandler::removeCallbacks)
         ambientDimRunnable?.let(mainHandler::removeCallbacks)
         ambientDimRunnable = null
         leaveAmbientMode()
-        showActionCardUi(command)
-        scheduleEventTakeoverTimeout(activeEventTakeover!!)
-        publishMqttState()
+        if (actionCard == null) hideActionCardUi()
+        if (camera == null) hideCameraUi()
+        return true
     }
 
     private fun showActionCardUi(card: WallModeMqttCommand.ShowActionCard) {
@@ -1959,6 +2259,42 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         binding.actionCardOverlay.visibility = View.GONE
     }
 
+    private fun showCameraUi(camera: WallModeMqttCommand.ShowCamera) {
+        val settings = prefs.load()
+        binding.cameraTakeover.setOnClickListener { dismissEventTakeover(camera.id) }
+        binding.cameraTakeover.visibility = View.VISIBLE
+        binding.ambientScreensaver.stopSlideshowVideo() // silence it and free its decoder too
+        updateDashboardCamera() // free the decoder before this stream starts
+        if (camera.stream != null) {
+            binding.cameraTakeover.play(camera.stream)
+        } else if (camera.entityId != null) {
+            binding.cameraTakeover.start(
+                HomeAssistantClient(settings.homeAssistantUrl, prefs.homeAssistantToken()),
+                camera.entityId
+            )
+        }
+        binding.adminTapZone.bringToFront()
+        // Someone opened it from the dashboard: no need to draw attention.
+        if (camera.id == DASHBOARD_CAMERA_ID) return
+        // Calm pulse for as long as the camera shows; hideCameraUi clears it on tap or timeout.
+        lightRing?.handle(
+            LightRingCommand.ShowAlert(
+                id = CAMERA_LED_ALERT_ID,
+                layer = LightLayer(CAMERA_LED_COLOR, 255, LightEffect.PULSE),
+                priority = camera.priority,
+                seconds = camera.seconds
+            )
+        )
+    }
+
+    private fun hideCameraUi() {
+        if (binding.cameraTakeover.visibility != View.VISIBLE) return
+        binding.cameraTakeover.stop()
+        binding.cameraTakeover.visibility = View.GONE
+        lightRing?.handle(LightRingCommand.ClearAlert(CAMERA_LED_ALERT_ID))
+        updateDashboardCamera()
+    }
+
     private fun restoreEventTakeover(state: Bundle?) {
         if (state == null) return
         activeDashboardProfile = DashboardProfile.entries.firstOrNull {
@@ -1971,30 +2307,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             MqttContract.parseCommand("takeover", payload, retained = false)
                 as? WallModeMqttCommand.ShowActionCard
         }
+        val priority = state.getInt(STATE_TAKEOVER_PRIORITY)
+        val camera = MqttContract.validatedCameraTakeover(
+            id,
+            state.getString(STATE_TAKEOVER_CAMERA),
+            state.getString(STATE_TAKEOVER_STREAM),
+            seconds = null,
+            priority = priority
+        )
         val returnUrl = state.getString(STATE_TAKEOVER_RETURN_URL).orEmpty()
         val returnMode = state.getString(STATE_TAKEOVER_RETURN_MODE).orEmpty()
         val expiresAt = state.getLong(STATE_TAKEOVER_EXPIRES_AT)
         if (id.isBlank() ||
             (actionCard != null && actionCard.id != id) ||
-            (actionCard == null && !KioskPreferences.isHttpOrHttpsUrl(url)) ||
+            (actionCard == null && camera == null && !KioskPreferences.isHttpOrHttpsUrl(url)) ||
             !KioskPreferences.isHttpOrHttpsUrl(returnUrl) ||
             expiresAt <= SystemClock.elapsedRealtime()
         ) return
         activeEventTakeover = ActiveEventTakeover(
             id = id,
-            url = url.takeIf { actionCard == null },
+            url = url.takeIf { actionCard == null && camera == null },
             actionCard = actionCard,
-            priority = state.getInt(STATE_TAKEOVER_PRIORITY),
+            camera = camera,
+            priority = priority,
             returnUrl = returnUrl,
             returnDisplayMode = returnMode,
             expiresAtElapsedRealtime = expiresAt,
-            webContentReplaced = state.getBoolean(STATE_TAKEOVER_REPLACED_WEB, actionCard == null)
+            webContentReplaced = state.getBoolean(STATE_TAKEOVER_REPLACED_WEB, actionCard == null && camera == null)
         )
     }
 
     private fun resumeEventTakeover(): Boolean {
         val takeover = activeEventTakeover ?: return false
         takeover.actionCard?.let(::showActionCardUi)
+            ?: takeover.camera?.let(::showCameraUi)
             ?: loadWebUrl(takeover.url ?: return false, prefs.load(), rememberAsDashboard = false)
         scheduleEventTakeoverTimeout(takeover)
         return true
@@ -2039,6 +2385,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         eventTakeoverTimeout = null
         activeEventTakeover = null
         hideActionCardUi()
+        hideCameraUi()
         return hadTakeover
     }
 
@@ -2171,7 +2518,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun captureCurrentPreview(): LocalControlPreviewResult {
-        val capture = CompletableFuture<Bitmap?>()
+        val capture = SettableFuture.create<Bitmap?>()
         mainHandler.post {
             val bitmap = runCatching {
                 val source = binding.root
@@ -2199,18 +2546,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
             }.getOrNull()
-            if (!capture.complete(bitmap)) {
+            if (!capture.set(bitmap)) {
                 bitmap?.recycle()
             }
         }
         val bitmap = try {
             capture.get(PREVIEW_CAPTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
-            capture.complete(null)
+            capture.set(null)
             Thread.currentThread().interrupt()
             null
         } catch (_: Exception) {
-            capture.complete(null)
+            capture.set(null)
             null
         } ?: return LocalControlPreviewResult.Unavailable("WallMode is not visible")
 
@@ -2227,12 +2574,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun webViewVersionName(): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return WebView.getCurrentWebViewPackage()?.versionName ?: "unknown"
+        }
+        // API 23-25 has no provider lookup; check the two stock WebView provider packages.
+        return listOf("com.google.android.webview", "com.android.webview").firstNotNullOfOrNull { pkg ->
+            runCatching { packageManager.getPackageInfo(pkg, 0).versionName }.getOrNull()
+        } ?: "unknown"
+    }
+
     private fun registerNetworkMonitoring() {
         if (networkCallbackRegistered) {
             return
         }
         try {
-            connectivityManager.registerDefaultNetworkCallback(networkCallback)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                connectivityManager.registerDefaultNetworkCallback(networkCallback)
+            } else {
+                // API 23: no default-network callback; frames have one Wi-Fi network, so any
+                // Internet-capable network is equivalent.
+                connectivityManager.registerNetworkCallback(
+                    NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build(),
+                    networkCallback
+                )
+            }
             networkCallbackRegistered = true
             prefs.recordNetworkState("registered")
         } catch (e: Exception) {
@@ -2379,12 +2747,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     companion object {
         private const val TAG = "WallModeMain"
+        private const val BANNER_LED_BLINK_SECONDS = 3
         private const val ADMIN_GESTURE_TAP_COUNT = 5
         private const val ADMIN_GESTURE_WINDOW_MS = 2_500L
         private const val IMMICH_RETRY_DELAY_MS = 30_000L
         private const val IMMICH_THUMBNAIL_RETRY_DELAY_MS = 5_000L
+        private const val SLIDESHOW_VIDEO_MAX_MS = 10 * 60_000L
         private const val QUICK_RELOAD_DELAY_MS = 1_200L
         private const val SCREENSAVER_WEATHER_REFRESH_MS = 30 * 60_000L
+        private const val HA_WEATHER_REFRESH_MS = 5 * 60_000L
+        private const val SLIDESHOW_SWIPE_DP = 60
+        private const val QUICK_PANEL_EDGE_DP = 32
+        private const val QUICK_PANEL_OPEN_DP = 48
         private const val MQTT_STATE_INTERVAL_MS = 60_000L
         private const val MAIN_FRAME_LOAD_TIMEOUT_MS = 30_000L
         private const val PRESENCE_ANALYSIS_INTERVAL_MS = 250L
@@ -2403,6 +2777,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val STATE_TAKEOVER_ID = "takeover_id"
         private const val STATE_TAKEOVER_URL = "takeover_url"
         private const val STATE_TAKEOVER_CARD = "takeover_card"
+        private const val STATE_TAKEOVER_CAMERA = "takeover_camera"
+        private const val STATE_TAKEOVER_STREAM = "takeover_stream"
+        private const val CAMERA_LED_ALERT_ID = "takeover-camera"
+        private const val DASHBOARD_CAMERA_ID = "dashboard-camera"
+        private const val DASHBOARD_CAMERA_SECONDS = 60
+        private const val CAMERA_LED_COLOR = 0xFFFFFF
         private const val STATE_TAKEOVER_PRIORITY = "takeover_priority"
         private const val STATE_TAKEOVER_RETURN_URL = "takeover_return_url"
         private const val STATE_TAKEOVER_RETURN_MODE = "takeover_return_mode"

@@ -72,7 +72,8 @@ internal class BannerOverlay(
             intArrayOf(Color.rgb(22, 47, 57), Color.rgb(11, 21, 30))
         ).apply {
             cornerRadius = dp(22).toFloat()
-            setStroke(dp(1), Color.argb(130, Color.red(accent), Color.green(accent), Color.blue(accent)))
+            // Solid level-colored edge so the level reads at a glance from across the room.
+            setStroke(dp(3), accent)
         }
         card.clipToOutline = true
         title.text = notice.title

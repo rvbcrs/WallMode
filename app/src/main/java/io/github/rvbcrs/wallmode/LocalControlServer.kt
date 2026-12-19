@@ -494,6 +494,22 @@ class LocalControlServer(
               <label class="check"><input type="checkbox" name="clearMqttPassword" />Remove the saved MQTT password</label>
             </fieldset>
         """.trimIndent() else ""
+        val haTokenFields = if (section == "dashboard") """
+            <fieldset class="settings-group stack">
+              <legend>Home Assistant access token (native screen)</legend>
+              <p class="muted" id="ha-token-state">${if (prefs.hasHomeAssistantToken()) "A token is saved." else "No token is saved."} Leave empty to keep it. Saved tokens are never returned to the browser.</p>
+              <label for="haAccessToken">New long-lived access token</label>
+              <input class="field" id="haAccessToken" name="haAccessToken" type="password" maxlength="4096" autocomplete="off" />
+              <label class="check"><input type="checkbox" name="clearHaAccessToken" />Remove the saved token</label>
+            </fieldset>
+            <fieldset class="settings-group stack">
+              <legend>Camera stream (native screen)</legend>
+              <p class="muted" id="camera-stream-state">${cameraStreamState(prefs.hasNativeCameraStream())}</p>
+              <label for="cameraStream">New RTSP address, e.g. rtsp://user:password@192.168.0.71:554/camera</label>
+              <input class="field" id="cameraStream" name="cameraStream" type="password" maxlength="2048" autocomplete="off" />
+              <label class="check"><input type="checkbox" name="clearCameraStream" />Remove the saved stream</label>
+            </fieldset>
+        """.trimIndent() else ""
         val body = """
             $supportCard
             <div class="card settings-card">
@@ -503,6 +519,7 @@ class LocalControlServer(
                 <input type="hidden" name="_revision" value="${escapeHtml(LocalControlSettings.revision(section, settings))}" />
                 ${LocalControlSettings.render(section, settings)}
                 $mqttPasswordFields
+                $haTokenFields
                 <div class="save-bar">
                   <p class="save-result" role="status" aria-live="polite"></p>
                   <button class="btn primary" type="submit">${LocalControlStyle.icon("save")} Save $title settings</button>
@@ -521,6 +538,10 @@ class LocalControlServer(
         )
     }
 
+    private fun cameraStreamState(saved: Boolean) =
+        (if (saved) "A stream is saved: the first camera card plays it directly." else "No stream is saved: camera cards use Home Assistant's stream.") +
+            " Leave empty to keep it. The address can hold a password, so it is never returned to the browser."
+
     private fun saveSettingsConfig(section: String, params: Map<String, String>): Response {
         if (!LocalControlSettings.isSection(section)) {
             return textResponse(Response.Status.NOT_FOUND, "Unknown settings tab")
@@ -530,6 +551,8 @@ class LocalControlServer(
                 val json = JSONObject().put("ok", true).put("message", message)
                     .put("revision", LocalControlSettings.revision(section, prefs.load()))
                 if (section == "device") json.put("hasMqttPassword", prefs.hasMqttPassword())
+                if (section == "dashboard") json.put("hasHomeAssistantToken", prefs.hasHomeAssistantToken())
+                    .put("cameraStreamState", cameraStreamState(prefs.hasNativeCameraStream()))
                 newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json.toString())
             },
             onFailure = { error ->
@@ -723,6 +746,18 @@ class LocalControlServer(
                       status.dataset.error = result.ok ? 'false' : 'true';
                       if (result.ok) {
                         form.elements['_revision'].value = result.revision;
+                        if (form.elements['haAccessToken']) {
+                          form.elements['haAccessToken'].value = '';
+                          form.elements['clearHaAccessToken'].checked = false;
+                          document.getElementById('ha-token-state').textContent =
+                            (result.hasHomeAssistantToken ? 'A token is saved.' : 'No token is saved.') +
+                            ' Leave empty to keep it. Saved tokens are never returned to the browser.';
+                        }
+                        if (form.elements['cameraStream']) {
+                          form.elements['cameraStream'].value = '';
+                          form.elements['clearCameraStream'].checked = false;
+                          document.getElementById('camera-stream-state').textContent = result.cameraStreamState;
+                        }
                         if (form.elements['mqttPassword']) {
                           form.elements['mqttPassword'].value = '';
                           form.elements['clearMqttPassword'].checked = false;
