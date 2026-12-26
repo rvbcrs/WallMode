@@ -74,7 +74,24 @@ internal class CameraTakeoverView @JvmOverloads constructor(
 
     /** When set, a stream error calls this instead of retrying the same URL (HLS URLs expire). */
     var onStreamError: (() -> Unit)? = null
-    private val retryStream = Runnable { player?.prepare() }
+    private val retryStream = Runnable { reconnect() }
+
+    /** When the last video frame came in, or the connection was started. */
+    @Volatile
+    private var lastFrameAt = 0L
+
+    /** A stream that goes quiet, or that its server closes, reports no error: the picture just freezes. */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            postDelayed(this, WATCHDOG_MS)
+            if (SystemClock.elapsedRealtime() - lastFrameAt < STALL_MS) return
+            Log.w(TAG, "Camera stream stalled")
+            lastFrameAt = SystemClock.elapsedRealtime()
+            showStatus(R.string.camera_connecting)
+            onLive?.invoke(false)
+            onStreamError?.invoke() ?: reconnect()
+        }
+    }
 
     @Volatile
     private var session: Any? = null
@@ -103,6 +120,7 @@ internal class CameraTakeoverView @JvmOverloads constructor(
             .build()
         val exo = ExoPlayer.Builder(context).setLoadControl(loadControl).build().also { player = it }
         exo.setVideoTextureView(video)
+        exo.setVideoFrameMetadataListener { _, _, _, _ -> lastFrameAt = SystemClock.elapsedRealtime() }
         if (!audio) {
             exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
@@ -135,7 +153,7 @@ internal class CameraTakeoverView @JvmOverloads constructor(
                 RtspMediaSource.Factory()
                     .setForceUseRtpTcp(true)
                     .setTimeoutMs(RTSP_TIMEOUT_MS)
-                    .setSocketFactory(SdpSessionNameFixSocketFactory)
+                    .setSocketFactory(RtspSdpFixSocketFactory)
                     .createMediaSource(item)
             } else {
                 // Home Assistant answers the first playlist request only once a segment exists.
@@ -144,7 +162,20 @@ internal class CameraTakeoverView @JvmOverloads constructor(
             }
         )
         exo.playWhenReady = true
+        lastFrameAt = SystemClock.elapsedRealtime()
         exo.prepare()
+        postDelayed(watchdog, WATCHDOG_MS)
+    }
+
+    /** Opens the stream again from its live start; without the seek it would wait to reach the old position. */
+    private fun reconnect() {
+        removeCallbacks(retryStream)
+        lastFrameAt = SystemClock.elapsedRealtime()
+        player?.apply {
+            stop()
+            seekToDefaultPosition()
+            prepare()
+        }
     }
 
     /** Shows Home Assistant camera [entityId] by polling its snapshot, at most every [frameMs], over the stored access token. */
@@ -179,6 +210,7 @@ internal class CameraTakeoverView @JvmOverloads constructor(
     fun stop() {
         session = null
         removeCallbacks(retryStream)
+        removeCallbacks(watchdog)
         player?.release()
         player = null
         video.visibility = GONE
@@ -231,6 +263,9 @@ internal class CameraTakeoverView @JvmOverloads constructor(
         const val MIN_FRAME_MS = 250L
         const val RETRY_MS = 2_000L
         const val RTSP_TIMEOUT_MS = 8_000L
+        // Longer than the RTSP timeout, so a camera that does not answer still reports its own error.
+        const val STALL_MS = 10_000L
+        const val WATCHDOG_MS = 2_000L
         const val HLS_READ_TIMEOUT_MS = 20_000
         const val BACKDROP_DELAY_MS = 1_000L
         // Live view: start after a quarter second of video and never hold more than two seconds.

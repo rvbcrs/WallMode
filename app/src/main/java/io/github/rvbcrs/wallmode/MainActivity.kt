@@ -59,6 +59,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -68,6 +69,7 @@ import com.google.android.material.textfield.TextInputLayout
 import com.google.common.util.concurrent.SettableFuture
 import io.github.rvbcrs.wallmode.databinding.ActivityMainBinding
 import kotlin.math.abs
+import kotlin.math.max
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +104,9 @@ private data class ActiveEventTakeover(
     val returnUrl: String,
     val returnDisplayMode: String,
     val expiresAtElapsedRealtime: Long,
-    val webContentReplaced: Boolean
+    val webContentReplaced: Boolean,
+    /** The camera someone had opened on the screen before this event's camera; it comes back afterwards. */
+    val resumeCamera: WallModeMqttCommand.ShowCamera? = null
 )
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
@@ -139,9 +143,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var mqttManager: MqttManager? = null
     private var lightRing: LightRing? = null
     private lateinit var quickPanel: QuickPanelView
-    /** Where a touch began on the top edge (raw Y), or NaN: a swipe down from there opens the quick panel. */
-    private var quickPanelSwipeStartY = Float.NaN
-    private var consumeQuickPanelGesture = false
+    private lateinit var cameraMenu: CameraMenuView
+    /** Where a touch began on the top or bottom edge (raw), Y is NaN elsewhere; see [handleEdgeSwipe]. */
+    private var edgeSwipeStartX = 0f
+    private var edgeSwipeStartY = Float.NaN
+    private var edgeSwipeFromTop = false
+    private var consumeEdgeSwipe = false
     @Volatile private var builtInCardsOnlyOrigin: String? = null
     private var pendingLightRingPermissionRequest = false
     private var localControlServerPort = -1
@@ -300,12 +307,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         binding.ambientScreensaver.videoSound = prefs.slideshowVideoSound
         quickPanel = QuickPanelView(this, lightRing, prefs) { binding.ambientScreensaver.videoSound = it }
         binding.root.addView(quickPanel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        cameraMenu = CameraMenuView(this, { HomeAssistantClient(prefs.load().homeAssistantUrl, prefs.homeAssistantToken()) }, ::showMenuCamera)
+        binding.root.addView(cameraMenu, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         binding.ambientScreensaver.onBackdrop = binding.nativeDashboard::setBackdrop
         binding.nativeDashboard.onCameraTap = { entityId, stream ->
-            // The card's HLS stream when it has one, else the same camera by snapshots.
+            // The card's stream when it has one; the entity gives snapshots without it, or once an HLS address expires.
             showCameraTakeover(
-                WallModeMqttCommand.ShowCamera(DASHBOARD_CAMERA_ID, entityId.takeIf { stream == null }, stream,
-                    DASHBOARD_CAMERA_SECONDS, MqttContract.DEFAULT_TAKEOVER_PRIORITY)
+                WallModeMqttCommand.ShowCamera(DASHBOARD_CAMERA_ID, entityId, stream,
+                    MqttContract.DEFAULT_TAKEOVER_SECONDS, MqttContract.DEFAULT_TAKEOVER_PRIORITY)
             )
         }
         binding.nativeDashboard.onConfigLoaded = prefs::setNativeDashboardCache
@@ -383,7 +392,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             outState.putString(STATE_TAKEOVER_RETURN_URL, takeover.returnUrl)
             outState.putString(STATE_TAKEOVER_RETURN_MODE, takeover.returnDisplayMode)
             outState.putLong(STATE_TAKEOVER_EXPIRES_AT, takeover.expiresAtElapsedRealtime)
-            outState.putBoolean(STATE_TAKEOVER_REPLACED_WEB, takeover.webContentReplaced)
+            outState.putString(STATE_TAKEOVER_RESUME_CAMERA, takeover.resumeCamera?.entityId)
+            outState.putString(STATE_TAKEOVER_RESUME_STREAM, takeover.resumeCamera?.stream)
         }
         super.onSaveInstanceState(outState)
     }
@@ -424,12 +434,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             return handled
         }
-        if (ev != null && quickPanel.isOpen) {
-            // The panel takes every touch; using it counts as activity, but never wakes the slideshow beneath.
+        if (ev != null && (quickPanel.isOpen || cameraMenu.isOpen)) {
+            // The panel or menu takes every touch; using it counts as activity, but never wakes the slideshow beneath.
             if (!isAmbientDimmed) resetAmbientTimer()
             return super.dispatchTouchEvent(ev)
         }
-        if (ev != null && handleQuickPanelSwipe(ev)) return true
+        if (ev != null && handleEdgeSwipe(ev)) return true
         val skips = slideshowSkips
         if (ev != null && isAmbientDimmed && skips != null &&
             binding.ambientScreensaver.visibility == View.VISIBLE
@@ -1210,41 +1220,54 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * Tracks a swipe down from the top edge and opens the quick panel once it is long enough; the screen
-     * beneath gets a cancel. Returns true while the gesture belongs to the panel.
+     * Tracks a swipe down from the top edge (quick panel) or up from the bottom edge (camera menu, once
+     * cameras are chosen for it) and opens it once the swipe is long enough; the screen beneath gets a
+     * cancel. Returns true while the gesture belongs to the panel or menu.
      */
-    private fun handleQuickPanelSwipe(ev: MotionEvent): Boolean {
+    private fun handleEdgeSwipe(ev: MotionEvent): Boolean {
         val density = resources.displayMetrics.density
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                consumeQuickPanelGesture = false
-                quickPanelSwipeStartY = if (ev.rawY <= QUICK_PANEL_EDGE_DP * density) ev.rawY else Float.NaN
+                consumeEdgeSwipe = false
+                edgeSwipeFromTop = ev.rawY <= EDGE_SWIPE_START_DP * density
+                // Newer Android keeps the lowest strip for its own home swipe: start above that there.
+                val homeSwipe = ViewCompat.getRootWindowInsets(binding.root)
+                    ?.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures())?.bottom ?: 0
+                val fromBottom = ev.rawY >= binding.root.height - homeSwipe - EDGE_SWIPE_START_DP * density
+                edgeSwipeStartX = ev.rawX
+                edgeSwipeStartY = if (edgeSwipeFromTop || fromBottom) ev.rawY else Float.NaN
             }
-            MotionEvent.ACTION_MOVE -> if (!quickPanelSwipeStartY.isNaN() &&
-                ev.rawY - quickPanelSwipeStartY >= QUICK_PANEL_OPEN_DP * density
+            MotionEvent.ACTION_MOVE -> if (!edgeSwipeStartY.isNaN() && (
+                    if (edgeSwipeFromTop) ev.rawY - edgeSwipeStartY >= QUICK_PANEL_OPEN_DP * density
+                    // Early, or the dashboard scrolls along; but dragging a slider sideways is not a swipe up.
+                    else edgeSwipeStartY - ev.rawY >= max(CAMERA_MENU_OPEN_DP * density, abs(ev.rawX - edgeSwipeStartX))
+                )
             ) {
-                quickPanelSwipeStartY = Float.NaN
-                consumeQuickPanelGesture = true
+                edgeSwipeStartY = Float.NaN
+                val cameras = if (edgeSwipeFromTop) emptyList() else prefs.cameraMenu().filter { it.shown }
+                if (!edgeSwipeFromTop && cameras.isEmpty()) return false
+                consumeEdgeSwipe = true
                 consumeAmbientWakeGesture = false
                 val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
                 super.dispatchTouchEvent(cancel)
                 cancel.recycle()
-                quickPanel.open()
+                if (edgeSwipeFromTop) quickPanel.open() else cameraMenu.open(cameras)
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                quickPanelSwipeStartY = Float.NaN
-                if (consumeQuickPanelGesture) {
-                    consumeQuickPanelGesture = false
+                edgeSwipeStartY = Float.NaN
+                if (consumeEdgeSwipe) {
+                    consumeEdgeSwipe = false
                     return true
                 }
             }
         }
-        return consumeQuickPanelGesture
+        return consumeEdgeSwipe
     }
 
     private fun enterAmbientMode(settings: KioskSettings, showScreensaver: Boolean) {
         quickPanel.close()
+        cameraMenu.close()
         val transition = ++ambientTransitionGeneration
         binding.ambientScreensaver.animate().cancel()
         applyAmbientBrightness(settings)
@@ -1857,7 +1880,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     throw LocalControlSettingsException("Close WallMode settings on the tablet, then save again")
                 }
                 if (activeEventTakeover != null) {
-                    throw LocalControlSettingsException("Wait for the current event or camera view to finish, then save again")
+                    throw LocalControlSettingsException("Close the current event or camera view, then save again")
                 }
                 change()
             }
@@ -1964,6 +1987,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     internal fun handleMqttCommand(command: WallModeMqttCommand) {
+        if (activeEventTakeover?.camera != null &&
+            (command is WallModeMqttCommand.OpenUrl || command is WallModeMqttCommand.SetDisplayMode)
+        ) {
+            publishMqttState() // the camera keeps the screen; put the control in Home Assistant back
+            return
+        }
         when (command) {
             WallModeMqttCommand.Reload -> reloadCurrentTarget()
             WallModeMqttCommand.RestartEngine -> recreateCurrentEngine()
@@ -2137,9 +2166,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             loadDashboard()
         } else if (takeover.actionCard != null) {
             showActionCardUi(takeover.actionCard)
-        } else if (takeover.camera != null) {
-            showCameraUi(takeover.camera)
-        } else {
+        } else if (takeover.camera == null) { // a camera view reconnects by itself: reloading would only blank it
             loadWebUrl(takeover.url ?: return, prefs.load(), rememberAsDashboard = false)
         }
     }
@@ -2166,15 +2193,39 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun showCameraTakeover(command: WallModeMqttCommand.ShowCamera) {
+        val shown = activeEventTakeover?.camera
+        val samePicture = shown != null && shown.stream == command.stream &&
+            (command.stream != null || shown.entityId == command.entityId)
+        if (samePicture && shown?.id == DASHBOARD_CAMERA_ID && command.id != DASHBOARD_CAMERA_ID) {
+            if (command.priority < activeEventTakeover!!.priority) return
+            // Someone is already watching this camera: announce the event, but do not give the picture an end.
+            if (command.chime) playDoorbellChime(this)
+            pulseRing(command)
+            return
+        }
         if (!replaceTakeover(command.id, command.priority, command.seconds, camera = command)) return
         if (command.chime) playDoorbellChime(this)
-        showCameraUi(command)
+        // The same picture again (a second ring, a person who then rings) keeps playing.
+        showCameraUi(command, restart = !samePicture)
         scheduleEventTakeoverTimeout(activeEventTakeover!!)
         publishMqttState()
     }
 
+    /** Shows a camera picked in the camera menu until a tap; an event's camera only interrupts it. */
+    private fun showMenuCamera(camera: MenuCamera) {
+        // Someone at the screen chose this one, so it also replaces a doorbell that is showing.
+        activeEventTakeover = activeEventTakeover?.let {
+            if (it.camera != null) it.copy(priority = MqttContract.MIN_TAKEOVER_PRIORITY) else it
+        }
+        showCameraTakeover(
+            WallModeMqttCommand.ShowCamera(DASHBOARD_CAMERA_ID, camera.entity.takeIf { camera.stream.isEmpty() },
+                camera.stream.ifEmpty { null }, MqttContract.DEFAULT_TAKEOVER_SECONDS, MqttContract.DEFAULT_TAKEOVER_PRIORITY)
+        )
+    }
+
     /**
-     * Makes this the active takeover unless a different, higher-priority one is showing. Keeps the
+     * Makes this the active takeover unless a different, higher-priority one is showing, or a camera: that
+     * gives way only to another camera, because the live picture must never drop off the screen. Keeps the
      * first takeover's return point, so a chain of events still restores the original page and mode.
      * Exactly one of [url], [actionCard] or [camera] is set; only a URL replaces the web content.
      */
@@ -2188,6 +2239,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     ): Boolean {
         val current = activeEventTakeover
         if (current != null && current.id != id && priority < current.priority) return false
+        if (current?.camera != null && camera == null) return false
 
         val returnUrl = current?.returnUrl
             ?: binding.webView.url?.takeIf(KioskPreferences::isHttpOrHttpsUrl)
@@ -2203,7 +2255,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             returnUrl = returnUrl,
             returnDisplayMode = returnMode,
             expiresAtElapsedRealtime = SystemClock.elapsedRealtime() + seconds * 1_000L,
-            webContentReplaced = url != null || current?.webContentReplaced == true
+            webContentReplaced = url != null || current?.webContentReplaced == true,
+            resumeCamera = if (id == DASHBOARD_CAMERA_ID) null
+                else current?.camera?.takeIf { it.id == DASHBOARD_CAMERA_ID } ?: current?.resumeCamera
         )
         eventTakeoverTimeout?.let(mainHandler::removeCallbacks)
         ambientDimRunnable?.let(mainHandler::removeCallbacks)
@@ -2259,24 +2313,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         binding.actionCardOverlay.visibility = View.GONE
     }
 
-    private fun showCameraUi(camera: WallModeMqttCommand.ShowCamera) {
-        val settings = prefs.load()
+    private fun showCameraUi(camera: WallModeMqttCommand.ShowCamera, restart: Boolean = true) {
+        cameraMenu.close()
         binding.cameraTakeover.setOnClickListener { dismissEventTakeover(camera.id) }
         binding.cameraTakeover.visibility = View.VISIBLE
         binding.ambientScreensaver.stopSlideshowVideo() // silence it and free its decoder too
         updateDashboardCamera() // free the decoder before this stream starts
-        if (camera.stream != null) {
-            binding.cameraTakeover.play(camera.stream)
-        } else if (camera.entityId != null) {
-            binding.cameraTakeover.start(
-                HomeAssistantClient(settings.homeAssistantUrl, prefs.homeAssistantToken()),
-                camera.entityId
-            )
-        }
+        if (restart) startCameraPicture(camera)
         binding.adminTapZone.bringToFront()
-        // Someone opened it from the dashboard: no need to draw attention.
-        if (camera.id == DASHBOARD_CAMERA_ID) return
-        // Calm pulse for as long as the camera shows; hideCameraUi clears it on tap or timeout.
+        // Someone opened it on the screen: no need to draw attention, nor for a doorbell it replaced.
+        if (camera.id == DASHBOARD_CAMERA_ID) {
+            lightRing?.handle(LightRingCommand.ClearAlert(CAMERA_LED_ALERT_ID))
+            return
+        }
+        pulseRing(camera)
+    }
+
+    /** Calm pulse for the event's ttl; hideCameraUi clears it earlier when the camera closes. */
+    private fun pulseRing(camera: WallModeMqttCommand.ShowCamera) {
         lightRing?.handle(
             LightRingCommand.ShowAlert(
                 id = CAMERA_LED_ALERT_ID,
@@ -2285,6 +2339,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 seconds = camera.seconds
             )
         )
+    }
+
+    private fun startCameraPicture(camera: WallModeMqttCommand.ShowCamera) {
+        val view = binding.cameraTakeover
+        fun snapshots(entityId: String) =
+            view.start(HomeAssistantClient(prefs.load().homeAssistantUrl, prefs.homeAssistantToken()), entityId)
+        val hls = camera.stream != null && !MqttContract.isRtspUrl(camera.stream)
+        // Home Assistant's HLS address dies with its stream, so retrying it could fail forever.
+        view.onStreamError = camera.entityId?.takeIf { hls }?.let { entityId -> { snapshots(entityId) } }
+        if (camera.stream != null) view.play(camera.stream) else camera.entityId?.let(::snapshots)
     }
 
     private fun hideCameraUi() {
@@ -2311,7 +2375,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val camera = MqttContract.validatedCameraTakeover(
             id,
             state.getString(STATE_TAKEOVER_CAMERA),
-            state.getString(STATE_TAKEOVER_STREAM),
+            state.getString(STATE_TAKEOVER_STREAM)?.takeIf(MqttContract::isRtspUrl), // else its snapshots
             seconds = null,
             priority = priority
         )
@@ -2322,7 +2386,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             (actionCard != null && actionCard.id != id) ||
             (actionCard == null && camera == null && !KioskPreferences.isHttpOrHttpsUrl(url)) ||
             !KioskPreferences.isHttpOrHttpsUrl(returnUrl) ||
-            expiresAt <= SystemClock.elapsedRealtime()
+            (camera == null && expiresAt <= SystemClock.elapsedRealtime())
         ) return
         activeEventTakeover = ActiveEventTakeover(
             id = id,
@@ -2333,7 +2397,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             returnUrl = returnUrl,
             returnDisplayMode = returnMode,
             expiresAtElapsedRealtime = expiresAt,
-            webContentReplaced = state.getBoolean(STATE_TAKEOVER_REPLACED_WEB, actionCard == null && camera == null)
+            webContentReplaced = true, // a new activity has no page yet
+            resumeCamera = MqttContract.validatedCameraTakeover(
+                DASHBOARD_CAMERA_ID,
+                state.getString(STATE_TAKEOVER_RESUME_CAMERA),
+                state.getString(STATE_TAKEOVER_RESUME_STREAM)?.takeIf(MqttContract::isRtspUrl),
+                seconds = null,
+                priority = null
+            )
         )
     }
 
@@ -2348,6 +2419,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun scheduleEventTakeoverTimeout(takeover: ActiveEventTakeover) {
         eventTakeoverTimeout?.let(mainHandler::removeCallbacks)
+        if (takeover.camera?.id == DASHBOARD_CAMERA_ID) return // opened on the screen: stays until someone closes it
         val remaining = takeover.expiresAtElapsedRealtime - SystemClock.elapsedRealtime()
         if (remaining <= 0L) {
             dismissEventTakeover(takeover.id)
@@ -2360,6 +2432,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun dismissEventTakeover(id: String? = null, restoreDisplayMode: Boolean = true) {
         val takeover = activeEventTakeover ?: return
         if (id != null && takeover.id != id) return
+        takeover.resumeCamera?.let { camera ->
+            activeEventTakeover = takeover.copy(priority = MqttContract.MIN_TAKEOVER_PRIORITY)
+            showCameraTakeover(camera)
+            return
+        }
         cancelEventTakeover()
         pendingRetry?.let(mainHandler::removeCallbacks)
         pendingRetry = null
@@ -2757,8 +2834,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val SCREENSAVER_WEATHER_REFRESH_MS = 30 * 60_000L
         private const val HA_WEATHER_REFRESH_MS = 5 * 60_000L
         private const val SLIDESHOW_SWIPE_DP = 60
-        private const val QUICK_PANEL_EDGE_DP = 32
+        private const val EDGE_SWIPE_START_DP = 32
         private const val QUICK_PANEL_OPEN_DP = 48
+        private const val CAMERA_MENU_OPEN_DP = 16
         private const val MQTT_STATE_INTERVAL_MS = 60_000L
         private const val MAIN_FRAME_LOAD_TIMEOUT_MS = 30_000L
         private const val PRESENCE_ANALYSIS_INTERVAL_MS = 250L
@@ -2781,13 +2859,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val STATE_TAKEOVER_STREAM = "takeover_stream"
         private const val CAMERA_LED_ALERT_ID = "takeover-camera"
         private const val DASHBOARD_CAMERA_ID = "dashboard-camera"
-        private const val DASHBOARD_CAMERA_SECONDS = 60
         private const val CAMERA_LED_COLOR = 0xFFFFFF
         private const val STATE_TAKEOVER_PRIORITY = "takeover_priority"
         private const val STATE_TAKEOVER_RETURN_URL = "takeover_return_url"
         private const val STATE_TAKEOVER_RETURN_MODE = "takeover_return_mode"
         private const val STATE_TAKEOVER_EXPIRES_AT = "takeover_expires_at"
-        private const val STATE_TAKEOVER_REPLACED_WEB = "takeover_replaced_web"
+        private const val STATE_TAKEOVER_RESUME_CAMERA = "takeover_resume_camera"
+        private const val STATE_TAKEOVER_RESUME_STREAM = "takeover_resume_stream"
         private const val STATE_ACTIVE_PROFILE = "active_profile"
         private const val STATE_PENDING_SCHEDULED_PROFILE = "pending_scheduled_profile"
         private const val STATE_PRESENCE_PERMISSION_ATTEMPTED = "presence_permission_attempted"

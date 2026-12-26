@@ -72,8 +72,9 @@ internal sealed interface WallModeMqttCommand {
     ) : WallModeMqttCommand
     /**
      * Fullscreen live camera, e.g. when the doorbell rings: an RTSP [stream] played directly, or else
-     * a Home Assistant camera [entityId] shown by snapshot. At least one is set. [chime] plays the
-     * built-in doorbell sound once as it appears.
+     * a Home Assistant camera [entityId] shown by snapshot. At least one is set. It closes after
+     * [seconds], unless someone opened it on the screen itself. [chime] plays the built-in doorbell
+     * sound once as it appears.
      */
     data class ShowCamera(
         val id: String,
@@ -453,7 +454,7 @@ internal object MqttContract {
     const val DEFAULT_ANNOUNCEMENT_VOLUME = 80
     internal val TAKEOVER_ID = Regex("[A-Za-z0-9_-]{1,64}")
     internal val ACTION_ID = Regex("[A-Za-z0-9_-]{1,32}")
-    private val CAMERA_ENTITY_ID = Regex("camera\\.[a-z0-9_]{1,200}")
+    internal val CAMERA_ENTITY_ID = Regex("camera\\.[a-z0-9_]{1,200}")
     private const val MAX_STREAM_URL_LENGTH = 512
     private val EVENT_ID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 }

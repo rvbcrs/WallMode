@@ -187,6 +187,14 @@ class LocalControlServer(
             method == Method.GET && path == "/actions" -> pageActions(session)
             method == Method.GET && LocalControlSettings.isSection(path.removePrefix("/")) ->
                 pageSettings(session, path.removePrefix("/"))
+            method == Method.GET && path == "/cameras" -> pageCameras(session)
+            method == Method.POST && path == "/action/cameras" -> runCatching {
+                prefs.setCameraMenu(CameraMenu.fromForm(requestParams, prefs.cameraMenu()))
+            }.fold(
+                onSuccess = { redirectWithMessage("Camera menu saved", "/cameras") },
+                // Only our own validation messages, never the address itself.
+                onFailure = { redirectWithMessage((it as? IllegalArgumentException)?.message ?: "Could not save the camera menu", "/cameras") }
+            )
             method == Method.GET && path == "/security" -> pageSecurity(session)
             method == Method.POST && path == "/logout" -> handleLogout(session)
             method == Method.GET && path == "/api/status" -> statusJson()
@@ -568,6 +576,48 @@ class LocalControlServer(
         )
     }
 
+    /** Chooses the cameras of the menu that a swipe up from the bottom edge opens. */
+    private fun pageCameras(session: IHTTPSession): Response {
+        val saved = prefs.cameraMenu()
+        val found = HomeAssistantClient(prefs.load().homeAssistantUrl, prefs.homeAssistantToken()).fetchCameras()
+        val rows = CameraMenu.merge(saved, found.orEmpty()).mapIndexed { i, camera ->
+            val hasStream = camera.stream.isNotEmpty()
+            """
+                <fieldset class="settings-group stack">
+                  <input type="hidden" name="entity_$i" value="${escapeHtml(camera.entity)}" />
+                  <label class="check"><input type="checkbox" name="show_$i" ${if (camera.shown) "checked" else ""} />${escapeHtml(camera.name)}</label>
+                  <p class="muted">${escapeHtml(camera.entity)}</p>
+                  <label for="name_$i">Name in the menu</label>
+                  <input class="field" id="name_$i" name="name_$i" maxlength="${CameraMenu.MAX_NAME_LENGTH}" value="${escapeHtml(camera.name)}" />
+                  <label for="stream_$i">${if (hasStream) "A live address is saved. New address (leave empty to keep it)" else "Live address, rtsp://… (empty: refreshing snapshots)"}</label>
+                  <input class="field" id="stream_$i" name="stream_$i" type="password" maxlength="2048" autocomplete="off" />
+                  ${if (hasStream) """<label class="check"><input type="checkbox" name="clear_$i" />Remove the saved address</label>""" else ""}
+                </fieldset>
+            """.trimIndent()
+        }.joinToString("")
+        val notice = if (found == null) {
+            """<p class="muted">Home Assistant did not answer, so only saved cameras are listed. Check the Home Assistant address and access token under Dashboard.</p>"""
+        } else ""
+        val body = """
+            <div class="card">
+              <h2>Camera menu</h2>
+              <p class="muted section-help">Swipe up from the bottom edge of the tablet to open a menu with the cameras ticked here; tap one to watch it fullscreen. Live addresses can hold a password, so they are never returned to the browser.</p>
+              $notice
+              <form method="post" action="/action/cameras" class="stack">
+                $rows
+                <div class="save-bar"><button class="btn primary" type="submit">${LocalControlStyle.icon("save")} Save camera menu</button></div>
+              </form>
+            </div>
+        """.trimIndent()
+        return renderPage(
+            title = "Cameras",
+            activePath = "/cameras",
+            message = session.parms["msg"],
+            body = body,
+            session = session
+        )
+    }
+
     private fun pageSecurity(session: IHTTPSession): Response {
         val body = """
             <div class="card">
@@ -635,6 +685,7 @@ class LocalControlServer(
         "/actions" -> "Quick controls, right at your fingertips."
         "/dashboard" -> "The right dashboard, at the right moment."
         "/display" -> "Make your display feel at home."
+        "/cameras" -> "Every camera, one swipe away."
         "/browser" -> "Fine-tune how your dashboard runs."
         "/device" -> "Connect your display to the rest of your home."
         "/system" -> "Keep WallMode running smoothly."
@@ -671,6 +722,7 @@ class LocalControlServer(
             navLink("/actions", "Actions"),
             navLink("/dashboard", "Dashboard"),
             navLink("/display", "Display"),
+            navLink("/cameras", "Cameras"),
             navLink("/browser", "Browser"),
             navLink("/device", "Device"),
             navLink("/system", "System"),
@@ -1126,6 +1178,7 @@ class LocalControlServer(
             "/actions",
             "/dashboard",
             "/display",
+            "/cameras",
             "/browser",
             "/device",
             "/system",

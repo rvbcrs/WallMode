@@ -821,6 +821,13 @@ class KioskPreferences(context: Context) {
         prefs.edit().remove(KEY_NATIVE_CAMERA_STREAM).apply()
     }
 
+    /** Every camera the settings keep for the camera menu, ticked or not; addresses may hold a password. */
+    internal fun cameraMenu(): List<MenuCamera> = CameraMenu.parse(prefs.getString(KEY_CAMERA_MENU, "").orEmpty())
+
+    internal fun setCameraMenu(cameras: List<MenuCamera>) {
+        prefs.edit().putString(KEY_CAMERA_MENU, CameraMenu.toJson(cameras)).apply()
+    }
+
     /** The last Home Assistant dashboard config the native screen drew, if it was for [path]. */
     fun nativeDashboardCache(path: String): String? =
         prefs.getString(KEY_NATIVE_DASHBOARD_CACHE, null)
@@ -1181,6 +1188,7 @@ class KioskPreferences(context: Context) {
         private const val KEY_HA_ACCESS_TOKEN = "ha_access_token"
         // ponytail: pre-release keys of the fixed native layout; the stream URL held credentials.
         private const val KEY_NATIVE_CAMERA_STREAM = "native_camera_stream"
+        private const val KEY_CAMERA_MENU = "camera_menu"
         private val OBSOLETE_KEYS = listOf("native_lights", "native_calendars")
         private const val KEY_APPEND_KIOSK = "append_kiosk"
         private const val KEY_RELOAD_INTERVAL_SECONDS = "reload_interval_seconds"

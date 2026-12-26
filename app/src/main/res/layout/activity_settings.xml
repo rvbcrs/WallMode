@@ -426,6 +426,14 @@
                                         android:layout_marginTop="8dp"
                                         android:text="@string/clear_native_camera_stream" />
 
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btn_choose_menu_cameras"
+                                        style="@style/Widget.WallMode.Button.GlassOutlined"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="8dp"
+                                        android:text="@string/camera_menu_choose" />
+
                                     <TextView
                                         android:id="@+id/current_url_value"
                                         android:layout_width="match_parent"

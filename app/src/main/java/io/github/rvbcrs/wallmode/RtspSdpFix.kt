@@ -8,14 +8,18 @@ import java.net.Socket
 import javax.net.SocketFactory
 
 /**
- * media3 (up to 1.12 at least) rejects the SDP line `s= ` (RFC 4566's recommended form for an
- * unnamed session, which mediamtx sends) because it trims each line before matching it. This
- * rewrites the space to `-` in the first bytes of an RTSP connection: same length, so
+ * Same-length rewrites in the first bytes of an RTSP connection (the DESCRIBE answer), so
  * Content-Length stays right. Data past [SCAN_LIMIT], the RTP stream, is never touched.
+ * - media3 (up to 1.12 at least) rejects the SDP line `s= ` (RFC 4566's recommended form for an
+ *   unnamed session, which mediamtx sends) because it trims each line before matching it: the
+ *   space becomes `-`.
+ * - media3's Opus reader requires an Opus ID header in the RTP stream, which RFC 7587 senders such as
+ *   UniFi Protect never send, so the whole stream fails ("ID Header missing"). The rtpmap encoding
+ *   ` opus` becomes ` opux`, which media3 does not know and skips; the camera's AAC track still plays.
  */
-internal class SdpSessionNameFix(input: InputStream) : FilterInputStream(input) {
+internal class RtspSdpFix(input: InputStream) : FilterInputStream(input) {
     private var scanned = 0
-    private var lastThree = 0
+    private var lastFour = 0
 
     override fun read(): Int {
         val byte = super.read()
@@ -28,25 +32,31 @@ internal class SdpSessionNameFix(input: InputStream) : FilterInputStream(input) 
         return n
     }
 
-    // ponytail: also renames "s= Name" to "s=-Name"; the session name is cosmetic for playback.
+    // ponytail: also renames "s= Name" to "s=-Name" and any " opus" to " opux"; both are cosmetic elsewhere in an SDP.
     private fun fix(byte: Int): Int {
         if (scanned >= SCAN_LIMIT) return byte
         scanned++
-        val out = if (byte == ' '.code && lastThree == SESSION_PREFIX) '-'.code else byte
-        lastThree = ((lastThree shl 8) or out) and 0xFFFFFF
+        val out = when {
+            byte == ' '.code && lastFour and 0xFFFFFF == SESSION_PREFIX -> '-'.code
+            (byte or 0x20) == 's'.code && lastFour or 0x00202020 == OPUS_PREFIX -> byte - 's'.code + 'x'.code
+            else -> byte
+        }
+        lastFour = (lastFour shl 8) or out
         return out
     }
 
     internal companion object {
         const val SCAN_LIMIT = 64 * 1024
         private const val SESSION_PREFIX = ('\n'.code shl 16) or ('s'.code shl 8) or '='.code
+        /** " opu" with its letters lowercased (OR 0x20), so OPUS and Opus match too. */
+        private const val OPUS_PREFIX = (' '.code shl 24) or ('o'.code shl 16) or ('p'.code shl 8) or 'u'.code
     }
 }
 
-/** Plain sockets whose input passes through [SdpSessionNameFix]; for media3's RTSP client. */
-internal object SdpSessionNameFixSocketFactory : SocketFactory() {
+/** Plain sockets whose input passes through [RtspSdpFix]; for media3's RTSP client. */
+internal object RtspSdpFixSocketFactory : SocketFactory() {
     private class FixingSocket : Socket() {
-        private val fixed by lazy { SdpSessionNameFix(super.getInputStream()) }
+        private val fixed by lazy { RtspSdpFix(super.getInputStream()) }
         override fun getInputStream(): InputStream = fixed
     }
 

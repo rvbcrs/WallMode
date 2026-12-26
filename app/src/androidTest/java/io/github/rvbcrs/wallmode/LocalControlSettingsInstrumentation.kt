@@ -35,6 +35,7 @@ class LocalControlSettingsInstrumentation : Instrumentation() {
     private var supportUi = false
     private var presenceUi = false
     private var presencePermissionDenied = false
+    private var cameraUi = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -43,10 +44,26 @@ class LocalControlSettingsInstrumentation : Instrumentation() {
         supportUi = arguments?.getString("supportUi").toBoolean()
         presenceUi = arguments?.getString("presenceUi").toBoolean()
         presencePermissionDenied = arguments?.getString("presencePermissionDenied").toBoolean()
+        cameraUi = arguments?.getString("cameraUi").toBoolean()
         start()
     }
 
+    /** On its own: the settings checks below take minutes and share nothing with it. */
+    private fun runCameraCheck() {
+        val results = Bundle()
+        val resultCode = try {
+            CameraTakeoverInstrumentationChecks.run(this)
+            results.putString("stream", "PASS: an event camera closes after its ttl; a camera opened on the screen returns after it and outlasts the slideshow, remote commands and recreation until a tap.\n")
+            Activity.RESULT_OK
+        } catch (error: Throwable) {
+            results.putString("stream", "FAIL: camera-ui; ${error.message}\n") // fixture values only
+            Activity.RESULT_CANCELED
+        }
+        finish(resultCode, results)
+    }
+
     override fun onStart() {
+        if (cameraUi) return runCameraCheck()
         val storageName = "wallmode_http_test_${UUID.randomUUID()}"
         val isolated = object : ContextWrapper(targetContext) {
             override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =

@@ -184,6 +184,8 @@ class SettingsActivity : AppCompatActivity() {
             Toast.makeText(this, getString(R.string.native_camera_stream_cleared), Toast.LENGTH_SHORT).show()
         }
 
+        binding.btnChooseMenuCameras.setOnClickListener { chooseMenuCameras() }
+
         binding.btnClearMqttPassword.setOnClickListener {
             prefs.clearMqttPassword()
             binding.inputMqttPassword.text?.clear()
@@ -1549,6 +1551,30 @@ class SettingsActivity : AppCompatActivity() {
             putExtra(Intent.EXTRA_TEXT, json)
         }
         startActivity(Intent.createChooser(intent, getString(R.string.export_config)))
+    }
+
+    /** Ticks the cameras of the camera menu; names and live addresses are set in the browser panel. */
+    private fun chooseMenuCameras() {
+        val client = HomeAssistantClient(prefs.load().homeAssistantUrl, prefs.homeAssistantToken())
+        binding.btnChooseMenuCameras.isEnabled = false
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { client.fetchCameras() }
+            binding.btnChooseMenuCameras.isEnabled = true
+            val cameras = CameraMenu.merge(prefs.cameraMenu(), found.orEmpty())
+            if (cameras.isEmpty()) {
+                Toast.makeText(this@SettingsActivity, R.string.camera_menu_none_found, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val shown = BooleanArray(cameras.size) { cameras[it].shown }
+            MaterialAlertDialogBuilder(this@SettingsActivity)
+                .setTitle(R.string.camera_menu_choose)
+                .setMultiChoiceItems(cameras.map { it.name }.toTypedArray(), shown) { _, index, checked -> shown[index] = checked }
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    prefs.setCameraMenu(CameraMenu.kept(cameras.mapIndexed { index, camera -> camera.copy(shown = shown[index]) }))
+                }
+                .show()
+        }
     }
 
     private fun showImportDialog() {

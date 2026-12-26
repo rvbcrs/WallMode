@@ -18,6 +18,10 @@
     <string name="camera_live">LIVE</string>
     <string name="camera_connecting">Verbinden met camera…</string>
     <string name="camera_unavailable">Camera niet bereikbaar</string>
+    <string name="camera_menu_choose">Camera\'s in het cameramenu (swipe omhoog)</string>
+    <string name="camera_menu_none_found">Geen camera\'s gevonden. Controleer het Home Assistant-adres en het toegangstoken.</string>
+    <string name="camera_menu_loading">Laden…</string>
+    <string name="camera_menu_no_picture">Geen beeld</string>
     <string name="quick_screen">Scherm</string>
     <string name="quick_led">Ledrand</string>
     <string name="quick_follow_photo">Volgt foto</string>

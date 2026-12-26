@@ -120,9 +120,20 @@ internal class HomeAssistantClient(
     fun fetchState(entityId: String): String? =
         get(origin?.newBuilder()?.addPathSegments("api/states")?.addPathSegment(entityId)?.build())
 
-    /** Blocking REST GET of a camera's current JPEG snapshot; call off the main thread. Null on any failure. */
-    fun fetchCameraImage(entityId: String): ByteArray? =
-        get(origin?.newBuilder()?.addPathSegments("api/camera_proxy")?.addPathSegment(entityId)?.build()) { it.bytes() }
+    /** Blocking REST GET of the house's reachable cameras; call off the main thread. Null on any failure. */
+    fun fetchCameras(): List<MenuCamera>? =
+        get(origin?.newBuilder()?.addPathSegments("api/states")?.build())?.let(CameraMenu::fromStates)
+
+    /**
+     * Blocking REST GET of a camera's current snapshot; call off the main thread. Null on any failure.
+     * With a size Home Assistant scales a JPEG down to about that, but it may also send the full picture.
+     */
+    fun fetchCameraImage(entityId: String, width: Int? = null, height: Int? = null): ByteArray? =
+        get(origin?.newBuilder()?.addPathSegments("api/camera_proxy")?.addPathSegment(entityId)?.apply {
+            if (width != null && height != null) {
+                addQueryParameter("width", "$width").addQueryParameter("height", "$height")
+            }
+        }?.build()) { it.bytes() }
 
     private fun get(url: HttpUrl?): String? = get(url) { it.string() }
 

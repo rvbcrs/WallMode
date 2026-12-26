@@ -352,6 +352,10 @@
     <string name="card_danger_title">Reset WallMode settings</string>
     <string name="camera_connecting">Connecting to camera…</string>
     <string name="camera_unavailable">Camera unavailable</string>
+    <string name="camera_menu_choose">Cameras in the camera menu (swipe up)</string>
+    <string name="camera_menu_none_found">No cameras found. Check the Home Assistant address and access token.</string>
+    <string name="camera_menu_loading">Loading…</string>
+    <string name="camera_menu_no_picture">No picture</string>
     <string name="quick_screen">Screen</string>
     <string name="quick_led">LED ring</string>
     <string name="quick_follow_photo">Follows photo</string>

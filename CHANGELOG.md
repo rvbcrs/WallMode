@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Notification banners blink the Frameo LED ring for 3 seconds in the banner's level color.
 - **Photo frame** screensaver scene in the style of the Google Nest Hub: full-screen photos with an 800 ms crossfade, a bottom-left date, large Google Sans clock and current weather, the photo's date and place from Immich in the bottom-right corner, and sideways swipes for the next or previous photo (a tap wakes).
 - Immich slideshows also show the album's videos, like Frameo's "Play once": the poster photo fades into the video, which plays once with sound at the media volume (the quick panel's **Video sound** switch mutes only videos, not the doorbell) and holds its last frame; the slideshow moves on after the photo interval or at the video's end, whichever is later. A swipe skips it, and a camera takeover stops it.
+- **Camera menu** pulled up from the bottom edge: a still picture and the name of each camera chosen in the settings; a tap shows that camera fullscreen, live over RTSP when it has an address, else by snapshots. The browser panel's new **Cameras** page sets the names and live addresses.
 - Quick panel pulled down from the top edge: Android screen brightness, media volume and, on Frameo frames, the LED ring's switch, brightness, colors and **Follows photo** switch.
 - Camera takeovers accept `"chime": true` to play a built-in ding-dong doorbell sound as the camera appears.
 - **Home Assistant weather entity** setting: Aurora Weather and Photo frame can read a local `weather.*` entity (such as your own station) instead of Open-Meteo.
@@ -92,6 +93,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A camera opened on the screen, from the camera menu or a dashboard card, stays until it is tapped: it no longer expires into the slideshow, and it comes back after a doorbell takeover that interrupted it. While a camera shows, remote page and display commands do not close it, and a network recovery or a second event for the same camera does not restart its picture.
+- Closing a camera or action card after Android recreated the screen no longer leaves the dashboard empty.
+- A live camera whose stream goes quiet or is closed by its server no longer freezes on the last picture: WallMode reconnects after 10 seconds without a new frame.
+- RTSP cameras that offer an Opus track next to AAC, such as UniFi Protect's, play instead of failing.
 - Setting or checking the admin password no longer crashes on Android 6–7, which lack `PBKDF2WithHmacSHA256`; the hash work factor now adapts to the device so slow frames do not freeze.
 - **Save settings** and **Save & open dashboard** also store an admin password typed into the password fields.
 - The settings screen shrinks above the on-screen keyboard instead of sliding off the top, and tapping outside a text field closes the keyboard.

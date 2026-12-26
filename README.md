@@ -331,6 +331,15 @@ Swipe down from the top edge of the screen, on the dashboard or over the slidesh
 
 The brightness slider needs Android's **Modify system settings** permission. The first time you touch it, WallMode opens that settings screen. Over adb you can grant it directly: `adb shell appops set io.github.rvbcrs.wallmode WRITE_SETTINGS allow`.
 
+### Camera menu
+
+Swipe up from the bottom edge of the screen, on the dashboard or over the slideshow, to open a menu with a still picture and the name of each camera you chose. Tap one to watch it fullscreen; it stays until you tap the picture, which takes you back to where you were. A doorbell takeover interrupts it and gives the screen back when it ends. Tap beside the menu to close it; it also closes after a minute without touches. The swipe does nothing until a camera is chosen.
+
+Choose the cameras in WallMode's settings with **Cameras in the camera menu**, or on the browser panel's **Cameras** page. Both list the reachable `camera.*` entities of Home Assistant and need the access token from the native screen settings. The browser panel also sets the name in the menu and a live address for each camera:
+
+- With an `rtsp://` address the camera plays live, like a [camera takeover](#live-camera-takeovers) with a `stream`. The address can hold a password, so it is write-only, never exported and never logged.
+- Without one, WallMode shows the camera's snapshots, refreshed as often as its integration renews them.
+
 ### Frameo LED ring
 
 On Frameo photo frames with a serial LED ring (detected through the `ro.frameo.lights` system property and a writable `/dev/ttyS1`; verified on the Denver PFF-1082), WallMode adds an **LED ring** light with `Solid`, `Blink`, `Pulse`, and `Rainbow` effects and an **LED follows photo** switch. With **LED follows photo** on and no alert active, the ring takes each slideshow photo's color at the light's brightness, like Frameo's ambilight, also when the light is on; without a photo on screen it shows the light.
@@ -375,7 +384,7 @@ Rules:
 - IDs contain 1–64 letters, numbers, underscores, or hyphens.
 - `ttl` accepts 5–600 seconds and defaults to 30.
 - `priority` accepts 0–100 and defaults to 50.
-- A different event replaces the current event only at equal or higher priority.
+- A different event replaces the current event only at equal or higher priority. A live camera gives way only to another camera.
 - Updating the same ID refreshes its view and lifetime without lowering its priority.
 - Takeover state survives Android activity recreation, but not a process kill, force-stop, or reboot.
 - Automatic recovery does not replace an active takeover.
@@ -408,19 +417,23 @@ Use this entity in your own automations without subscribing to an MQTT topic. Ma
 
 ## Live camera takeovers
 
-A camera takeover shows a live camera fullscreen, for example when the doorbell rings, and restores the previous page and display mode afterwards like any takeover. Tap the picture to close it early. While it shows, the LED ring pulses slowly in white at the takeover's priority, so a higher-priority `led_alert` still wins; the pulse stops when the takeover ends.
+A camera takeover shows a live camera fullscreen, for example when the doorbell rings, and restores the previous page and display mode afterwards like any takeover. The LED ring pulses slowly in white for its `ttl` at the takeover's priority, so a higher-priority `led_alert` still wins; the pulse stops early when the camera closes.
+
+The picture closes after its `ttl`, or earlier when you tap it, on a `clear` command or from the LAN control panel. Showing the same camera again extends it and keeps the picture running.
+
+A camera opened on the screen itself, from the camera menu or a dashboard card, has no time limit. A takeover camera of equal or higher priority interrupts it, and it comes back when that one ends; if it is the same camera, only the chime and the LED ring announce the event. While any camera shows, the slideshow never starts and `display_mode`, `open_url`, URL takeovers and action cards are ignored.
 
 Publish it through the `takeover` command with `kind` set to `camera` and either an RTSP `stream` or a Home Assistant camera `entity`:
 
 ```bash
 mosquitto_pub -h 192.168.1.10 -u wallmode -P 'replace-me' \
   -t "wallmode/$DEVICE_SUFFIX/command/takeover" \
-  -m '{"action":"show","kind":"camera","id":"doorbell","stream":"rtsp://user:password@192.168.1.65:554/doorbell","ttl":60,"priority":80,"chime":true}'
+  -m '{"action":"show","kind":"camera","id":"doorbell","stream":"rtsp://user:password@192.168.1.65:554/doorbell","ttl":30,"priority":80,"chime":true}'
 ```
 
 - `stream` (`rtsp://` only) is played directly with hardware decoding, over TCP and with at most two seconds of buffer. This is real live video. Put the camera's credentials in the URL, URL-encoded when they contain `@ : / # %`. They travel in the MQTT payload, so use a read-only account for that one stream. WallMode does not log the URL.
 - `entity` (`camera.*`) is shown by polling the camera's snapshot with the Home Assistant token from the native screen settings. It refreshes only as often as the integration renews its snapshot, which for some cameras is every 15 seconds; prefer `stream` when the camera has one.
-- A portrait picture is fitted in the middle over a blurred copy of its first frame. If the camera cannot be reached, the screen says so and retries every 2 seconds until the takeover ends.
+- A portrait picture is fitted in the middle over a blurred copy of its first frame. If the camera cannot be reached, the screen says so and retries every 2 seconds until the camera is closed.
 - `"chime": true` plays a built-in two-tone ding-dong once as the camera appears, at the media volume (set it in the quick panel). The sound is synthesized for WallMode, so it carries no third-party license. A frame without a microphone, such as the Denver PFF-1082, cannot talk back through the doorbell.
 - `id`, `ttl`, `priority` and `{"action":"clear","id":"doorbell"}` follow the same rules as URL takeovers.
 
@@ -491,7 +504,7 @@ The panel includes:
 
 Each settings tab loads the saved values. URLs, including the Immich share link, are readable and editable; stored MQTT and admin passwords are never returned to the browser. Use **Save Dashboard settings**, **Save Display settings**, **Save Browser settings**, **Save Device settings**, or **Save System settings** to apply only that tab. Other tabs keep their saved values.
 
-Save errors are shown beside the button without clearing your edits. This includes invalid values, settings changed since the page was opened, native settings still open on the tablet, or an active event/camera takeover. Close tablet settings or wait for the event before retrying. For a stale page, copy any edits you want to retain before reloading the current values. JavaScript must be enabled for this in-place save behavior.
+Save errors are shown beside the button without clearing your edits. This includes invalid values, settings changed since the page was opened, native settings still open on the tablet, or an active event/camera takeover. Close tablet settings or the camera, or wait for the event, before retrying. For a stale page, copy any edits you want to retain before reloading the current values. JavaScript must be enabled for this in-place save behavior.
 
 Under **Device**, a blank new MQTT password keeps the stored password only when the broker host, port, TLS choice, and username stay the same. Changing that identity clears the old password; enter the new broker's credentials if required. Use **Remove the saved MQTT password** to explicitly clear it. Changing the LAN port shows the new address to reconnect and sign in; disabling the panel shows a confirmation and requires re-enabling it on the tablet. A theme change may also require signing in again.
 
